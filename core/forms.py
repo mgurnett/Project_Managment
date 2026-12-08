@@ -193,7 +193,7 @@ class PartForm(TagInputMixin):
         return cleaned_data
 
 
-class CompanyForm(TagInputMixin):
+class CompanyForm(forms.ModelForm):
     class Meta:
         model = Company
         fields = ['name', 'website', 'contact_name', 'email', 'phone', 'account_number', 'notes']
