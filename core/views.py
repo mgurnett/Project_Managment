@@ -20,7 +20,7 @@ from django.db.models.functions import Length
 from .models import (
     Part, Company, Manufacturer, Customer, Category, Location, PartDocument,
     InventoryAdjustment,
-    BOM, BOMItem, BOMDocument, Kit, KitItem, Assembly, Order, OrderItem, AssemblySale, AssemblySaleItem,
+    BOM, BOMItem, BOMSubAssembly, BOMDocument, Kit, KitItem, KitSubAssembly, Assembly, Order, OrderItem, AssemblySale, AssemblySaleItem,
     Quote, QuoteItem, Tag, Article
 )
 from .forms import (
@@ -268,7 +268,34 @@ class PartListView(ListView):
         ctx['companies'] = Company.objects.all()
         ctx['categories'] = Category.get_hierarchical_categories()
         ctx['locations'] = Location.objects.all()
-        ctx['total_count'] = self.get_queryset().count()
+
+        # Include built 900-series assemblies right in the Parts List once built
+        built_asm_qs = BOM.objects.filter(
+            is_archived=False
+        ).filter(
+            Q(quantity_on_hand__gt=0) | Q(built_assemblies__isnull=False)
+        ).distinct().order_by('assembly_number', 'name')
+        if filters['q']:
+            q_val = filters['q']
+            built_asm_qs = built_asm_qs.filter(
+                Q(assembly_number__icontains=q_val) |
+                Q(name__icontains=q_val) |
+                Q(description__icontains=q_val)
+            )
+        if filters['company'] or filters['category'] or filters['location'] or filters['confirmed'] == '0':
+            built_assemblies_for_parts = []
+        else:
+            built_assemblies_for_parts = list(built_asm_qs.prefetch_related('items__part', 'sub_assemblies__sub_assembly'))
+            for asm in built_assemblies_for_parts:
+                if asm.sale_price is not None:
+                    asm.effective_unit_price = asm.sale_price
+                    asm.is_using_build_cost = False
+                else:
+                    asm.effective_unit_price = asm.total_cost
+                    asm.is_using_build_cost = True
+                asm.total_value = asm.effective_unit_price * (asm.quantity_on_hand or 0)
+        ctx['built_assemblies_for_parts'] = built_assemblies_for_parts
+        ctx['total_count'] = self.get_queryset().count() + len(built_assemblies_for_parts)
 
         # Forward active parts filters to Count Sheet URL
         cs_params = {'from_parts': '1'}
@@ -1412,10 +1439,14 @@ class BOMDetailView(ArticleContextMixin, DetailView):
             .order_by('part__part_number', 'id')
         )
         ctx['items'] = items
+        sub_assemblies = list(self.object.sub_assemblies.select_related('sub_assembly').all())
+        ctx['sub_assemblies'] = sub_assemblies
         ctx['item_form'] = BOMItemForm(bom=self.object)
         ctx['documents'] = list(self.object.documents.all())
         ctx['document_form'] = BOMDocumentForm()
-        if items:
+        ctx['built_units'] = list(self.object.built_assemblies.order_by('-created_at'))
+        ctx['active_kits'] = list(self.object.kits.filter(status='PICKED').order_by('kit_number'))
+        if items or sub_assemblies:
             max_kits = []
             max_builds = []
             kitted_sets = []
@@ -1427,6 +1458,14 @@ class BOMDetailView(ArticleContextMixin, DetailView):
                 max_kits.append(uncommitted // req)
                 max_builds.append(on_hand // req)
                 kitted_sets.append(committed // req)
+            for sa in sub_assemblies:
+                req = sa.quantity or 1
+                on_hand = sa.sub_assembly.quantity_on_hand or 0
+                committed = sa.sub_assembly.quantity_committed or 0
+                uncommitted = max(0, on_hand - committed)
+                max_kits.append(uncommitted // req)
+                max_builds.append(on_hand // req)
+                kitted_sets.append(committed // req)
             ctx['max_kits_available'] = min(max_kits)
             ctx['max_builds_possible'] = min(max_builds)
             ctx['kitted_sets'] = min(kitted_sets)
@@ -1434,7 +1473,16 @@ class BOMDetailView(ArticleContextMixin, DetailView):
             ctx['max_kits_available'] = 0
             ctx['max_builds_possible'] = 0
             ctx['kitted_sets'] = 0
-        ctx['available_boms'] = BOM.objects.exclude(pk=self.object.pk).prefetch_related('items__part').order_by('assembly_number', 'name')
+        ctx['available_boms'] = BOM.objects.filter(is_archived=False).exclude(pk=self.object.pk).prefetch_related('items__part').order_by('assembly_number', 'name')
+        ctx['all_parts'] = Part.objects.select_related('category', 'location').order_by('part_number', 'name')
+        ctx['total_component_rows'] = len(items) + len(sub_assemblies)
+        est_cost = self.object.total_cost or Decimal('0.00')
+        sell_price = self.object.sell_price_for_quote or Decimal('0.00')
+        est_profit = sell_price - est_cost
+        ctx['est_cost'] = est_cost
+        ctx['sell_price'] = sell_price
+        ctx['est_profit'] = est_profit
+        ctx['est_margin_pct'] = (est_profit / sell_price * Decimal('100')) if sell_price > 0 else None
         return ctx
 
 
@@ -1445,32 +1493,25 @@ class BOMCreateView(CreateView):
 
     def get_initial(self):
         initial = super().get_initial()
-        cat_910 = Category.objects.filter(prefix='910').first()
-        target_part_id = (self.request.GET.get('target_part') or '').strip()
-        matched_cat = cat_910
-        if target_part_id.isdigit():
-            target_part = Part.objects.select_related('category').filter(pk=int(target_part_id)).first()
-            if target_part:
-                initial['target_assembly_part'] = target_part.pk
-                initial['target_assembly_number'] = target_part.part_number
-                initial['name'] = target_part.name or target_part.part_number
-                if target_part.description:
-                    initial['description'] = target_part.description
-                tp_prefix = target_part.category.get_prefix() if target_part.category else ''
-                if len(tp_prefix) == 3 and tp_prefix[:2] in ('94', '95'):
-                    matched_cat = Category.objects.filter(prefix='91' + tp_prefix[2]).first() or cat_910
-        if matched_cat:
-            initial['category'] = matched_cat.pk
-            initial['assembly_number'] = BOM.generate_next_assembly_number(prefix=matched_cat.prefix)
-        else:
-            initial['assembly_number'] = BOM.generate_next_assembly_number()
+        pl = (self.request.GET.get('product_line') or 'GW_PRODUCT').strip()
+        if pl not in BOM.PRODUCT_LINE_PREFIXES:
+            pl = 'GW_PRODUCT'
+        initial['product_line'] = pl
+        full_next = BOM.generate_next_assembly_number(prefix=BOM.PRODUCT_LINE_PREFIXES[pl])
+        initial['assembly_number'] = full_next.split('-', 1)[1] if '-' in full_next else full_next
         return initial
 
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
         ctx['all_parts'] = Part.objects.select_related('company', 'category').all().order_by('part_number')
-        ctx['available_boms'] = BOM.objects.prefetch_related('items__part').all().order_by('assembly_number', 'name')
+        ctx['available_boms'] = BOM.objects.filter(is_archived=False).prefetch_related('items__part').order_by('assembly_number', 'name')
         ctx['next_assembly_number'] = BOM.generate_next_assembly_number()
+        pl_meta = {}
+        for key, pref in BOM.PRODUCT_LINE_PREFIXES.items():
+            nxt = BOM.generate_next_assembly_number(prefix=pref)
+            suffix = nxt.split('-', 1)[1] if '-' in nxt else nxt
+            pl_meta[key] = {'prefix': pref, 'next_suffix': suffix}
+        ctx['product_line_meta_json'] = json.dumps(pl_meta)
         return ctx
 
     def form_valid(self, form):
@@ -1486,16 +1527,8 @@ class BOMCreateView(CreateView):
             added_count = 0
             for i, p_id in enumerate(part_ids):
                 p_str = str(p_id).strip() if p_id else ''
-                if not p_str or not p_str.isdigit():
+                if not p_str:
                     continue
-                part = Part.objects.filter(pk=int(p_str)).first()
-                if not part:
-                    continue
-
-                if part.superseded_by_id:
-                    replacement = part.get_effective_replacement()
-                    if replacement:
-                        part = replacement
 
                 try:
                     qty = int(quantities[i]) if i < len(quantities) and str(quantities[i]).strip() else 1
@@ -1506,6 +1539,40 @@ class BOMCreateView(CreateView):
 
                 ref = references[i].strip() if i < len(references) and references[i] else ''
                 item_note = notes_list[i].strip() if i < len(notes_list) and notes_list[i] else ''
+
+                if p_str.startswith('bom:'):
+                    sub_id_str = p_str.split(':', 1)[1].strip()
+                    if not sub_id_str.isdigit():
+                        continue
+                    sub_bom = BOM.objects.filter(pk=int(sub_id_str)).exclude(pk=bom.pk).first()
+                    if not sub_bom:
+                        continue
+                    existing_sa = BOMSubAssembly.objects.filter(parent_bom=bom, sub_assembly=sub_bom).first()
+                    if existing_sa:
+                        existing_sa.quantity += qty
+                        if item_note and not existing_sa.notes:
+                            existing_sa.notes = item_note
+                        existing_sa.save()
+                    else:
+                        BOMSubAssembly.objects.create(
+                            parent_bom=bom,
+                            sub_assembly=sub_bom,
+                            quantity=qty,
+                            notes=item_note,
+                        )
+                        added_count += 1
+                    continue
+
+                if not p_str.isdigit():
+                    continue
+                part = Part.objects.filter(pk=int(p_str)).first()
+                if not part:
+                    continue
+
+                if part.superseded_by_id:
+                    replacement = part.get_effective_replacement()
+                    if replacement:
+                        part = replacement
 
                 existing_item = BOMItem.objects.filter(bom=bom, part=part).first()
                 if existing_item:
@@ -1608,6 +1675,7 @@ def bom_new_revision_action(request, pk):
             new_num = None
 
         new_bom = BOM.objects.create(
+            product_line=bom.product_line,
             category=bom.category,
             assembly_number=new_num,
             target_assembly_part=bom.target_assembly_part,
@@ -1630,6 +1698,14 @@ def bom_new_revision_action(request, pk):
                 notes=item.notes,
             )
 
+        for sa in bom.sub_assemblies.select_related('sub_assembly').all():
+            BOMSubAssembly.objects.create(
+                parent_bom=new_bom,
+                sub_assembly=sa.sub_assembly,
+                quantity=sa.quantity,
+                notes=sa.notes,
+            )
+
         if old_articles:
             new_sys_tag = Tag.get_or_create_system_tag(new_bom)
             for art in old_articles:
@@ -1641,16 +1717,65 @@ def bom_new_revision_action(request, pk):
 
 
 def bom_toggle_archive_action(request, pk):
-    """POST action to archive or unarchive a BoM directly from its detail page."""
+    """POST action to archive or unarchive an Assembly / BoM."""
     bom = get_object_or_404(BOM, pk=pk)
     if request.method == 'POST':
         bom.is_archived = not bom.is_archived
         bom.save(update_fields=['is_archived', 'updated_at'])
         if bom.is_archived:
-            messages.success(request, f"BoM '{bom.name}' archived (hidden from main BoMs list unless 'Show Archived' is checked).")
+            messages.success(request, f"Assembly '{bom.assembly_number} - {bom.name}' archived.")
         else:
-            messages.success(request, f"BoM '{bom.name}' restored from archive.")
+            messages.success(request, f"Assembly '{bom.assembly_number} - {bom.name}' restored from archive.")
+    next_url = (request.POST.get('next') or '').strip()
+    if next_url:
+        return redirect(next_url)
     return redirect('bom_detail', pk=bom.pk)
+
+
+def bom_add_sub_assembly(request, pk):
+    """POST action to add another Assembly as a nested sub-assembly inside this Assembly's BoM."""
+    parent_bom = get_object_or_404(BOM, pk=pk)
+    if request.method == 'POST':
+        sub_id = (request.POST.get('sub_assembly') or '').strip()
+        try:
+            qty = max(1, int((request.POST.get('quantity') or '1').strip()))
+        except (ValueError, TypeError):
+            qty = 1
+        notes = (request.POST.get('notes') or '').strip()
+        if not sub_id.isdigit():
+            messages.error(request, "Please choose a Sub-Assembly to add.")
+            return redirect('bom_detail', pk=parent_bom.pk)
+        sub_bom = get_object_or_404(BOM, pk=int(sub_id))
+        if sub_bom.pk == parent_bom.pk:
+            messages.error(request, "An assembly cannot include itself as a sub-assembly.")
+            return redirect('bom_detail', pk=parent_bom.pk)
+        existing = BOMSubAssembly.objects.filter(parent_bom=parent_bom, sub_assembly=sub_bom).first()
+        if existing:
+            existing.quantity += qty
+            if notes and not existing.notes:
+                existing.notes = notes
+            existing.save()
+            messages.success(request, f"Updated {sub_bom.assembly_number} ({sub_bom.name}) quantity to {existing.quantity}.")
+        else:
+            BOMSubAssembly.objects.create(
+                parent_bom=parent_bom,
+                sub_assembly=sub_bom,
+                quantity=qty,
+                notes=notes,
+            )
+            messages.success(request, f"Added {qty}x {sub_bom.assembly_number} ({sub_bom.name}) to '{parent_bom.name}'.")
+    return redirect('bom_detail', pk=parent_bom.pk)
+
+
+def bom_remove_sub_assembly(request, pk, sub_pk):
+    """POST action to remove a nested sub-assembly from this Assembly's BoM."""
+    parent_bom = get_object_or_404(BOM, pk=pk)
+    sa = get_object_or_404(BOMSubAssembly, pk=sub_pk, parent_bom=parent_bom)
+    if request.method == 'POST':
+        name = f"{sa.sub_assembly.assembly_number} ({sa.sub_assembly.name})"
+        sa.delete()
+        messages.success(request, f"Removed sub-assembly {name} from '{parent_bom.name}'.")
+    return redirect('bom_detail', pk=parent_bom.pk)
 
 
 def bom_pick_list(request, pk):
@@ -1675,6 +1800,12 @@ class BOMUpdateView(UpdateView):
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
         ctx['all_parts'] = Part.objects.select_related('company', 'category').all().order_by('part_number')
+        pl_meta = {}
+        for key, pref in BOM.PRODUCT_LINE_PREFIXES.items():
+            nxt = BOM.generate_next_assembly_number(prefix=pref, exclude_pk=self.object.pk)
+            suffix = nxt.split('-', 1)[1] if '-' in nxt else nxt
+            pl_meta[key] = {'prefix': pref, 'next_suffix': suffix}
+        ctx['product_line_meta_json'] = json.dumps(pl_meta)
         return ctx
 
     def form_valid(self, form):
@@ -1703,6 +1834,40 @@ class BOMItemCreateView(CreateView):
 
     def get_bom(self):
         return get_object_or_404(BOM, pk=self.kwargs['bom_pk'])
+
+    def post(self, request, *args, **kwargs):
+        raw_part = (request.POST.get('part') or '').strip()
+        if raw_part.startswith('bom:'):
+            bom = self.get_bom()
+            blocked = _reject_if_bom_frozen(request, bom)
+            if blocked:
+                return blocked
+            sub_id_str = raw_part.split(':', 1)[1].strip()
+            if not sub_id_str.isdigit():
+                messages.error(request, "Invalid sub-assembly selection.")
+                return redirect('bom_detail', pk=bom.pk)
+            sub_bom = get_object_or_404(BOM, pk=int(sub_id_str))
+            if sub_bom.pk == bom.pk:
+                messages.error(request, "An assembly cannot contain itself as a sub-assembly.")
+                return redirect('bom_detail', pk=bom.pk)
+            try:
+                qty = max(1, int(request.POST.get('quantity') or 1))
+            except (ValueError, TypeError):
+                qty = 1
+            notes = (request.POST.get('notes') or '').strip()
+            sa, created = BOMSubAssembly.objects.get_or_create(
+                parent_bom=bom,
+                sub_assembly=sub_bom,
+                defaults={'quantity': qty, 'notes': notes},
+            )
+            if not created:
+                sa.quantity += qty
+                if notes and not sa.notes:
+                    sa.notes = notes
+                sa.save()
+            messages.success(request, f"Added {qty}x {sub_bom.assembly_number} ({sub_bom.name}) to {bom.name}.")
+            return redirect('bom_detail', pk=bom.pk)
+        return super().post(request, *args, **kwargs)
 
     def get_form_kwargs(self):
         kwargs = super().get_form_kwargs()
@@ -4161,6 +4326,72 @@ def generate_and_save_invoice_pdf(sale, request=None):
     return rel_path, pdf_bytes
 
 
+def _deduct_sale_item_stock(item):
+    """
+    Deducts built stock for a paid/close-out invoice line item directly from
+    the Assembly (BOM.quantity_on_hand) and marks matching built unit(s) SOLD.
+    """
+    qty = item.quantity or 1
+    bom_obj = item.bom
+    if not bom_obj and item.item_number:
+        bom_obj = BOM.objects.filter(assembly_number=item.item_number).first()
+    if not bom_obj:
+        return None
+
+    bom_obj.refresh_from_db(fields=['quantity_on_hand', 'quantity_committed'])
+    old_oh = bom_obj.quantity_on_hand or 0
+    shortage = f"{bom_obj.assembly_number} (needed {qty}, had {old_oh} built)" if old_oh < qty else None
+
+    remaining_qty = qty
+    if item.serial_number:
+        asm = Assembly.objects.filter(serial_number=item.serial_number, status='BUILT').first()
+        if asm:
+            asm.status = 'SOLD'
+            asm.save()
+            remaining_qty = max(0, remaining_qty - 1)
+    if remaining_qty > 0:
+        bom_obj.refresh_from_db(fields=['quantity_on_hand'])
+        new_oh = max(0, (bom_obj.quantity_on_hand or 0) - remaining_qty)
+        BOM.objects.filter(pk=bom_obj.pk).update(quantity_on_hand=new_oh)
+        built_ids = list(
+            Assembly.objects.filter(bom=bom_obj, status='BUILT')
+            .order_by('id')
+            .values_list('id', flat=True)[:remaining_qty]
+        )
+        if built_ids:
+            Assembly.objects.filter(pk__in=built_ids).update(status='SOLD')
+    return shortage
+
+
+def _restore_sale_item_stock(item):
+    """Restores built stock to the Assembly (BOM.quantity_on_hand) when a paid invoice is reopened or deleted."""
+    qty = item.quantity or 1
+    bom_obj = item.bom
+    if not bom_obj and item.item_number:
+        bom_obj = BOM.objects.filter(assembly_number=item.item_number).first()
+    if not bom_obj:
+        return
+
+    remaining_qty = qty
+    if item.serial_number:
+        asm = Assembly.objects.filter(serial_number=item.serial_number, status='SOLD').first()
+        if asm:
+            asm.status = 'BUILT'
+            asm.save()
+            remaining_qty = max(0, remaining_qty - 1)
+    if remaining_qty > 0:
+        bom_obj.refresh_from_db(fields=['quantity_on_hand'])
+        new_oh = (bom_obj.quantity_on_hand or 0) + remaining_qty
+        BOM.objects.filter(pk=bom_obj.pk).update(quantity_on_hand=new_oh)
+        sold_ids = list(
+            Assembly.objects.filter(bom=bom_obj, status='SOLD')
+            .order_by('-id')
+            .values_list('id', flat=True)[:remaining_qty]
+        )
+        if sold_ids:
+            Assembly.objects.filter(pk__in=sold_ids).update(status='BUILT')
+
+
 def _get_quotable_assembly_parts():
     """Returns all active (non-archived) 930/940/950 Assembly Parts with their active BoM attached."""
     parts = list(
@@ -4234,7 +4465,7 @@ class AssemblySaleListView(ListView):
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
         filters = resolve_persistent_filters(self.request, 'sale_list_filters', SALE_FILTER_KEYS)
-        boms = list(BOM.objects.prefetch_related('items__part').order_by('assembly_number', 'name'))
+        boms = list(BOM.objects.filter(is_archived=False).prefetch_related('items__part').order_by('assembly_number', 'name'))
         for bom in boms:
             _compute_bom_kit_metrics(bom)
         ctx['assemblies'] = boms
@@ -4244,8 +4475,8 @@ class AssemblySaleListView(ListView):
             .select_related('category', 'bom', 'kit')
             .order_by('assembly_number')
         )
-        ctx['built_assemblies_count'] = sum(1 for p in ctx['assembly_parts'] if (p.quantity_on_hand or 0) > 0)
-        ctx['total_built_units'] = sum((p.quantity_on_hand or 0) for p in ctx['assembly_parts'])
+        ctx['built_assemblies_count'] = sum(1 for b in boms if (b.quantity_on_hand or 0) > 0)
+        ctx['total_built_units'] = sum((b.quantity_on_hand or 0) for b in boms)
 
         all_sales = list(AssemblySale.objects.prefetch_related('items').all())
         ctx['total_invoices_count'] = len(all_sales)
@@ -4296,7 +4527,7 @@ class AssemblySaleCreateView(CreateView):
 
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
-        boms = list(BOM.objects.prefetch_related('items__part').order_by('assembly_number', 'name'))
+        boms = list(BOM.objects.filter(is_archived=False).prefetch_related('items__part').order_by('assembly_number', 'name'))
         built_assemblies = list(
             Assembly.objects.filter(status='BUILT', is_archived=False)
             .select_related('category', 'bom')
@@ -4392,13 +4623,16 @@ class AssemblySaleCreateView(CreateView):
             return self.form_invalid(form)
 
         status_val = form.cleaned_data.get('status') or self.request.POST.get('status') or 'UNPAID'
-        is_paid = (status_val == 'PAID')
+        is_closeout = bool(form.cleaned_data.get('is_closeout'))
+        if is_closeout:
+            status_val = 'PAID'
+        is_paid = (status_val == 'PAID') or is_closeout
 
         with transaction.atomic():
             sale = form.save(commit=False)
             sale.status = status_val
             sale.stock_deducted = is_paid
-            if is_paid and not sale.payment_date:
+            if is_paid and not sale.payment_date and not is_closeout:
                 sale.payment_date = timezone.now().date()
             elif not is_paid and not form.cleaned_data.get('payment_date'):
                 sale.payment_date = None
@@ -4410,7 +4644,7 @@ class AssemblySaleCreateView(CreateView):
             for row in parsed_rows:
                 bom_obj = row['bom']
                 qty = row['quantity']
-                AssemblySaleItem.objects.create(
+                sale_item = AssemblySaleItem.objects.create(
                     sale=sale,
                     bom=bom_obj,
                     item_number=row['item_number'],
@@ -4421,28 +4655,10 @@ class AssemblySaleCreateView(CreateView):
                 )
                 total_units += qty
 
-                if bom_obj:
-                    bom_update_fields = ['updated_at']
-                    if not bom_obj.assembly_number and row['item_number']:
-                        bom_obj.assembly_number = row['item_number']
-                        bom_update_fields.append('assembly_number')
-                    if bom_obj.sale_price is None and row['unit_price'] > 0:
-                        bom_obj.sale_price = row['unit_price']
-                        bom_update_fields.append('sale_price')
-
-                    # If marked as PAID right away, deduct from built assembly inventory
-                    if is_paid:
-                        old_on_hand = bom_obj.quantity_on_hand or 0
-                        if old_on_hand < qty:
-                            shortages.append(f"{bom_obj.assembly_number} ({bom_obj.name}: invoiced {qty}, had {old_on_hand} built)")
-                        bom_obj.quantity_on_hand = max(0, old_on_hand - qty)
-                        bom_update_fields.append('quantity_on_hand')
-
-                    bom_obj.save(update_fields=bom_update_fields)
-                    try:
-                        bom_obj.sync_part()
-                    except Exception:
-                        pass
+                if is_paid:
+                    sh = _deduct_sale_item_stock(sale_item)
+                    if sh:
+                        shortages.append(sh)
 
             # Generate and save the PDF file to disk in media/invoices/
             generate_and_save_invoice_pdf(sale, request=self.request)
@@ -4563,7 +4779,7 @@ class AssemblySaleUpdateView(UpdateView):
 
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
-        ctx['assemblies'] = list(BOM.objects.prefetch_related('items__part').order_by('assembly_number', 'name'))
+        ctx['assemblies'] = list(BOM.objects.filter(is_archived=False).prefetch_related('items__part').order_by('assembly_number', 'name'))
         ctx['assembly_parts'] = _get_quotable_assembly_parts()
         ctx['built_assemblies'] = list(
             Assembly.objects.filter(status='BUILT', is_archived=False)
@@ -4652,14 +4868,12 @@ class AssemblySaleUpdateView(UpdateView):
 
                     # If stock was previously deducted, restore old quantities first
                     if old_stock_deducted:
-                        for old_item in sale.items.select_related('bom').all():
-                            if old_item.bom:
-                                old_item.bom.quantity_on_hand = (old_item.bom.quantity_on_hand or 0) + old_item.quantity
-                                old_item.bom.save(update_fields=['quantity_on_hand', 'updated_at'])
+                        for old_item in sale.items.select_related('bom', 'part').all():
+                            _restore_sale_item_stock(old_item)
 
                     sale.items.all().delete()
                     for row in new_rows:
-                        AssemblySaleItem.objects.create(
+                        created_item = AssemblySaleItem.objects.create(
                             sale=sale,
                             bom=row['bom'],
                             item_number=row['item_number'],
@@ -4668,27 +4882,22 @@ class AssemblySaleUpdateView(UpdateView):
                             quantity=row['quantity'],
                             unit_price=row['unit_price'],
                         )
-                        if row['bom'] and should_deduct:
-                            row['bom'].quantity_on_hand = max(0, (row['bom'].quantity_on_hand or 0) - row['quantity'])
-                            row['bom'].save(update_fields=['quantity_on_hand', 'updated_at'])
+                        if should_deduct:
+                            _deduct_sale_item_stock(created_item)
 
                     sale.stock_deducted = should_deduct
             else:
                 # Line items unchanged, check status transition
                 if should_deduct and not old_stock_deducted:
-                    for item in sale.items.select_related('bom').all():
-                        if item.bom:
-                            item.bom.quantity_on_hand = max(0, (item.bom.quantity_on_hand or 0) - item.quantity)
-                            item.bom.save(update_fields=['quantity_on_hand', 'updated_at'])
+                    for item in sale.items.select_related('bom', 'part').all():
+                        _deduct_sale_item_stock(item)
                     sale.stock_deducted = True
                 elif not should_deduct and old_stock_deducted:
-                    for item in sale.items.select_related('bom').all():
-                        if item.bom:
-                            item.bom.quantity_on_hand = (item.bom.quantity_on_hand or 0) + item.quantity
-                            item.bom.save(update_fields=['quantity_on_hand', 'updated_at'])
+                    for item in sale.items.select_related('bom', 'part').all():
+                        _restore_sale_item_stock(item)
                     sale.stock_deducted = False
 
-            if should_deduct and not sale.payment_date:
+            if should_deduct and not sale.payment_date and not sale.is_closeout:
                 sale.payment_date = timezone.now().date()
 
             if old_status != 'PAID' and new_status != 'PAID' and (form.has_changed() or items_changed):
@@ -4727,17 +4936,10 @@ def sale_mark_paid(request, pk):
 
     with transaction.atomic():
         if not sale.stock_deducted:
-            for item in sale.items.select_related('bom').all():
-                if item.bom:
-                    old_on_hand = item.bom.quantity_on_hand or 0
-                    if old_on_hand < item.quantity:
-                        shortages.append(f"{item.bom.assembly_number} (needed {item.quantity}, had {old_on_hand} built)")
-                    item.bom.quantity_on_hand = max(0, old_on_hand - item.quantity)
-                    item.bom.save(update_fields=['quantity_on_hand', 'updated_at'])
-                    try:
-                        item.bom.sync_part()
-                    except Exception:
-                        pass
+            for item in sale.items.select_related('bom', 'part').all():
+                sh = _deduct_sale_item_stock(item)
+                if sh:
+                    shortages.append(sh)
             sale.stock_deducted = True
 
         sale.status = 'PAID'
@@ -4833,14 +5035,8 @@ class AssemblySaleDeleteView(DeleteView):
         sale = self.get_object()
         with transaction.atomic():
             if sale.stock_deducted:
-                for item in sale.items.select_related('bom').all():
-                    if item.bom:
-                        item.bom.quantity_on_hand = (item.bom.quantity_on_hand or 0) + item.quantity
-                        item.bom.save(update_fields=['quantity_on_hand', 'updated_at'])
-                        try:
-                            item.bom.sync_part()
-                        except Exception:
-                            pass
+                for item in sale.items.select_related('bom', 'part').all():
+                    _restore_sale_item_stock(item)
 
             # Remove saved PDF file if it exists
             if sale.pdf_file:
@@ -4994,7 +5190,7 @@ class QuoteCreateView(CreateView):
 
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
-        boms = list(BOM.objects.prefetch_related('items__part').order_by('assembly_number', 'name'))
+        boms = list(BOM.objects.filter(is_archived=False).prefetch_related('items__part').order_by('assembly_number', 'name'))
         built_assemblies = list(
             Assembly.objects.filter(status='BUILT', is_archived=False)
             .select_related('category', 'bom')
@@ -5127,7 +5323,7 @@ class QuoteUpdateView(UpdateView):
 
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
-        boms = list(BOM.objects.prefetch_related('items__part').order_by('assembly_number', 'name'))
+        boms = list(BOM.objects.filter(is_archived=False).prefetch_related('items__part').order_by('assembly_number', 'name'))
         ctx['assemblies'] = boms
         ctx['assembly_parts'] = _get_quotable_assembly_parts()
         ctx['built_assemblies'] = list(
@@ -5734,12 +5930,13 @@ class KitListView(ListView):
         ctx = super().get_context_data(**kwargs)
         ctx['current_status'] = (self.request.GET.get('status') or '').strip()
         ctx['current_q'] = (self.request.GET.get('q') or '').strip()
-        boms = list(BOM.objects.prefetch_related('items__part__location').order_by('assembly_number', 'name'))
+        boms = list(BOM.objects.filter(is_archived=False).prefetch_related('items__part__location', 'sub_assemblies__sub_assembly').order_by('assembly_number', 'name'))
         ctx['boms'] = boms
         boms_data = {}
         for b in boms:
-            boms_data[str(b.pk)] = [
+            rows = [
                 {
+                    'is_sub_assembly': False,
                     'bom_item_id': bi.pk,
                     'part_id': bi.part_id,
                     'part_number': bi.part.part_number,
@@ -5752,6 +5949,20 @@ class KitListView(ListView):
                 }
                 for bi in b.items.all()
             ]
+            for sa in b.sub_assemblies.all():
+                sb = sa.sub_assembly
+                rows.append({
+                    'is_sub_assembly': True,
+                    'sub_bom_id': sb.pk,
+                    'part_number': sb.assembly_number or f"ASM-{sb.pk}",
+                    'part_name': sb.name,
+                    'reference': '',
+                    'location': 'Assemblies',
+                    'required': sa.quantity or 1,
+                    'on_hand': sb.quantity_on_hand or 0,
+                    'available': sb.quantity_available,
+                })
+            boms_data[str(b.pk)] = rows
         ctx['boms_json'] = json.dumps(boms_data)
         catalog_parts = list(
             Part.objects.select_related('location', 'category')
@@ -5824,8 +6035,9 @@ def kit_pick_create(request):
 
     bom = get_object_or_404(BOM, pk=int(bom_id))
     bom_items = list(bom.items.select_related('part').all())
-    if not bom_items:
-        messages.error(request, f"BoM '{bom.name}' has no component parts.")
+    bom_subs = list(bom.sub_assemblies.select_related('sub_assembly').all())
+    if not bom_items and not bom_subs:
+        messages.error(request, f"Assembly '{bom.name}' has no component parts or sub-assemblies in its BoM.")
         return redirect('kit_list')
 
     cat_id = (request.POST.get('category') or '').strip()
@@ -5920,6 +6132,24 @@ def kit_pick_create(request):
                     part.quantity_committed = (part.quantity_committed or 0) + picked
                     part.quantity_availible = max(0, (part.quantity_on_hand or 0) - part.quantity_committed)
                     part.save(update_fields=['quantity_committed', 'quantity_availible', 'updated_at'])
+
+            for sa in bom_subs:
+                sub_bom = sa.sub_assembly
+                sub_bom.refresh_from_db(fields=['quantity_on_hand', 'quantity_committed'])
+                sub_req = sa.quantity or 1
+                sub_avail = max(0, (sub_bom.quantity_on_hand or 0) - (sub_bom.quantity_committed or 0))
+                sub_picked = min(sub_req, sub_avail)
+                KitSubAssembly.objects.create(
+                    kit=kit,
+                    sub_assembly=sub_bom,
+                    quantity_required=sub_req,
+                    quantity_picked=sub_picked,
+                )
+                grand_req += sub_req
+                grand_picked += sub_picked
+                if sub_picked > 0:
+                    sub_bom.quantity_committed = (sub_bom.quantity_committed or 0) + sub_picked
+                    BOM.objects.filter(pk=sub_bom.pk).update(quantity_committed=sub_bom.quantity_committed)
 
             if i == 0:
                 _attach_entity_form_document(request, kit, 'kits', default_type='sop')
@@ -6110,6 +6340,12 @@ def kit_cancel_action(request, pk):
                     part.quantity_committed = max(0, old_c - min(old_c, req))
                     part.quantity_availible = max(0, (part.quantity_on_hand or 0) - part.quantity_committed)
                     part.save(update_fields=['quantity_committed', 'quantity_availible', 'updated_at'])
+            for ksa in kit.kit_sub_assemblies.select_related('sub_assembly').all():
+                if ksa.quantity_picked:
+                    sb = ksa.sub_assembly
+                    old_c = sb.quantity_committed or 0
+                    new_c = max(0, old_c - min(old_c, ksa.quantity_picked))
+                    BOM.objects.filter(pk=sb.pk).update(quantity_committed=new_c)
             kit.status = 'CANCELLED'
             kit.save(update_fields=['status', 'updated_at'])
         messages.success(request, f"Kit {kit.kit_number} cancelled and picked component parts returned to available stock.")
@@ -6181,59 +6417,37 @@ class AssemblyListView(ListView):
 
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
-        atype = (self.request.GET.get('type') or '').strip()
+        product_line = (self.request.GET.get('product_line') or '').strip()
         q = (self.request.GET.get('q') or '').strip()
         show_archived = self.request.GET.get('show_archived') in ('1', 'true', 'on', 'yes')
-        ctx['current_type'] = atype
+        ctx['current_product_line'] = product_line
         ctx['current_q'] = q
         ctx['show_archived'] = show_archived
+        ctx['product_line_choices'] = BOM.PRODUCT_LINE_CHOICES
 
-        # Primary Assemblies Hub list: all 930 / 940 / 950 Assembly Parts
-        base_ap_qs = (
-            Part.objects.select_related('category')
-            .prefetch_related('target_boms', 'built_assembly_records')
-            .filter(
-                Q(category__prefix__startswith='93') |
-                Q(category__prefix__startswith='94') |
-                Q(category__prefix__startswith='95')
-            )
-        )
-        ctx['archived_count'] = base_ap_qs.filter(is_archived=True).count()
-        ap_qs = base_ap_qs if show_archived else base_ap_qs.filter(is_archived=False)
-        if atype in ('930', '940', '950'):
-            ap_qs = ap_qs.filter(category__prefix__startswith=atype[:2])
+        base_boms = BOM.objects.prefetch_related('items', 'sub_assemblies', 'built_assemblies').all()
+        ctx['archived_count'] = base_boms.filter(is_archived=True).count()
+        boms_qs = base_boms if show_archived else base_boms.filter(is_archived=False)
+        if product_line:
+            boms_qs = boms_qs.filter(product_line=product_line)
         if q:
-            ap_qs = ap_qs.filter(
-                Q(part_number__icontains=q) |
+            boms_qs = boms_qs.filter(
+                Q(assembly_number__icontains=q) |
                 Q(name__icontains=q) |
                 Q(description__icontains=q)
             )
-        assembly_parts = list(ap_qs.order_by('is_archived', 'part_number'))
-        bom_ids = []
-        for p in assembly_parts:
-            active_boms = [b for b in p.target_boms.all() if not b.is_archived]
-            p.linked_bom = active_boms[0] if active_boms else None
-            if p.linked_bom:
-                bom_ids.append(p.linked_bom.pk)
-            p.built_units_list = [u for u in p.built_assembly_records.all() if u.status == 'BUILT']
+        assembly_defs = list(boms_qs.order_by('is_archived', 'assembly_number', 'name'))
+        bom_ids = [b.pk for b in assembly_defs]
         picked_counts = {}
         if bom_ids:
             for row in Kit.objects.filter(bom_id__in=bom_ids, status='PICKED').values('bom_id').annotate(c=Count('id')):
                 picked_counts[row['bom_id']] = row['c']
-        for p in assembly_parts:
-            p.active_kits_count = picked_counts.get(p.linked_bom.pk, 0) if p.linked_bom else 0
-        ctx['assembly_parts'] = assembly_parts
+        for b in assembly_defs:
+            b.active_kits_count = picked_counts.get(b.pk, 0)
+            b.built_units_list = [u for u in b.built_assemblies.all() if u.status == 'BUILT']
+        ctx['assembly_defs'] = assembly_defs
 
-        ctx['picked_kits'] = Kit.objects.filter(status='PICKED').select_related('bom', 'bom__target_assembly_part', 'category').order_by('kit_number')
-        ctx['assembly_types'] = Assembly.ASSEMBLY_TYPE_CHOICES
-        ctx['assembly_categories'] = Category.objects.filter(
-            Q(prefix__startswith='93') | Q(prefix__startswith='94') | Q(prefix__startswith='95')
-        ).order_by('prefix', 'name')
-        ctx['next_numbers'] = {
-            '930': Assembly.generate_next_number('930'),
-            '940': Assembly.generate_next_number('940'),
-            '950': Assembly.generate_next_number('950'),
-        }
+        ctx['picked_kits'] = Kit.objects.filter(status='PICKED').select_related('bom', 'category').order_by('kit_number')
         pre_kit = self.request.GET.get('kit')
         ctx['preselected_kit_id'] = int(pre_kit) if pre_kit and pre_kit.isdigit() else None
         return ctx
@@ -6391,35 +6605,42 @@ def assembly_build_from_kit(request):
                 part.quantity_availible = max(0, part.quantity_on_hand - part.quantity_committed)
                 part.save(update_fields=['quantity_on_hand', 'quantity_committed', 'quantity_availible', 'updated_at'])
 
+        # Deduct any nested Sub-Assemblies picked in this Kit
+        for ksa in kit.kit_sub_assemblies.select_related('sub_assembly').all():
+            sb = ksa.sub_assembly
+            picked_sub = ksa.quantity_picked or 0
+            if picked_sub < (ksa.quantity_required or 0):
+                shortages.append(f"{sb.assembly_number} ({picked_sub}/{ksa.quantity_required})")
+            if picked_sub > 0:
+                sb.refresh_from_db(fields=['quantity_on_hand', 'quantity_committed'])
+                new_oh = max(0, (sb.quantity_on_hand or 0) - picked_sub)
+                new_comm = max(0, (sb.quantity_committed or 0) - min(sb.quantity_committed or 0, picked_sub))
+                BOM.objects.filter(pk=sb.pk).update(quantity_on_hand=new_oh, quantity_committed=new_comm)
+                sub_unit_ids = list(
+                    Assembly.objects.filter(bom=sb, status='BUILT').order_by('id').values_list('id', flat=True)[:picked_sub]
+                )
+                if sub_unit_ids:
+                    Assembly.objects.filter(pk__in=sub_unit_ids).update(status='CONSUMED')
+
         kit_num = kit.kit_number
-        kit_part_id = kit.part_id
         kit_bom = kit.bom
 
         assembly = Assembly.objects.create(
             assembly_type=assembly_type,
             category=asm_category,
-            assembly_number=assembly_number,
+            assembly_number=kit_bom.assembly_number or assembly_number,
             serial_number=serial_number,
-            name=name,
+            name=kit_bom.name,
             kit=None,
             bom=kit_bom,
-            sale_price=sale_price,
+            sale_price=kit_bom.sale_price if kit_bom.sale_price is not None else sale_price,
             status='BUILT',
         )
 
-        # Automatically delete the Kit once built into an Assembly and update/clean up its 92x catalog Part
+        # Automatically delete the Kit once built into an Assembly
+        kit.kit_sub_assemblies.all().delete()
         kit.kit_items.all().delete()
         kit.delete()
-        if kit_part_id:
-            remaining_kits = Kit.objects.filter(part_id=kit_part_id)
-            if remaining_kits.exists():
-                picked_cnt = remaining_kits.filter(status='PICKED').count()
-                Part.objects.filter(pk=kit_part_id).update(
-                    quantity_on_hand=picked_cnt,
-                    quantity_availible=picked_cnt,
-                )
-            elif not BOMItem.objects.filter(part_id=kit_part_id).exists():
-                Part.objects.filter(pk=kit_part_id).delete()
 
     if shortages:
         messages.warning(

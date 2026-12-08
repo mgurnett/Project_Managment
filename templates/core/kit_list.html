@@ -210,6 +210,11 @@
                         <td class="py-3 small text-muted">{{ kit.created_at|date:"M d, Y" }}</td>
                         <td class="text-end pe-4 py-3">
                             <div class="d-inline-flex align-items-center gap-1">
+                                {% if kit.status == 'PICKED' %}
+                                    <a href="{% url 'assembly_list' %}?kit={{ kit.pk }}" class="btn btn-sm btn-custom fw-semibold" title="Build this kit into a finished assembly">
+                                        <i class="bi bi-tools me-1"></i>Assemble
+                                    </a>
+                                {% endif %}
                                 <a href="{% url 'kit_detail' kit.pk %}" class="btn btn-sm btn-outline-secondary">View / Update</a>
                                 {% if kit.status != 'PICKED' %}
                                     <form method="post" action="{% url 'kit_delete' kit.pk %}" class="d-inline" onsubmit="return confirm('Delete built/cancelled Kit {{ kit.kit_number }}? The built Assembly and component stock will not be affected.');">
@@ -306,6 +311,45 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function addPartRow(item) {
+        if (item.is_sub_assembly) {
+            const avail = Math.max(0, parseInt(item.available ?? 0, 10) || 0);
+            const req = Math.max(1, parseInt(item.required ?? 1, 10) || 1);
+            const defaultPick = Math.min(req, avail);
+            const isShort = defaultPick < req;
+
+            const tr = document.createElement('tr');
+            tr.dataset.available = avail;
+            if (isShort) tr.classList.add('table-warning', 'bg-opacity-10');
+
+            tr.innerHTML = `
+                <td class="ps-3 py-2">
+                    <div class="d-flex align-items-center gap-2">
+                        <span class="font-monospace fw-bold text-primary">${escapeHtml(item.part_number)}</span>
+                        <span class="fw-medium">${escapeHtml(item.part_name)}</span>
+                        <span class="badge bg-primary-subtle text-primary border border-primary-subtle" style="font-size: 0.7rem;">
+                            <i class="bi bi-boxes me-1"></i>Assembly
+                        </span>
+                    </div>
+                    <div class="short-note text-warning-emphasis ${isShort ? '' : 'd-none'}" style="font-size:0.72rem;">
+                        <i class="bi bi-exclamation-triangle me-1"></i>${avail <= 0 ? 'No built sub-assemblies available (set to 0)' : 'Short built stock (' + avail + ' avail)'}
+                    </div>
+                </td>
+                <td class="py-2 small text-muted loc-cell">Assemblies</td>
+                <td class="text-center py-2 font-monospace small">
+                    <span class="badge avail-badge ${avail >= req ? 'bg-success-subtle text-success' : (avail > 0 ? 'bg-warning-subtle text-dark' : 'bg-danger-subtle text-danger')}">${avail}</span>
+                </td>
+                <td class="text-center py-2">
+                    <input type="number" class="form-control form-control-sm text-center font-monospace pick-req-input" value="${req}" readonly>
+                </td>
+                <td class="text-center py-2">
+                    <input type="number" class="form-control form-control-sm text-center font-monospace pick-qty-input" value="${defaultPick}" readonly>
+                </td>
+                <td class="text-end pe-3 py-2 text-muted small">&mdash;</td>
+            `;
+            tbody.appendChild(tr);
+            return;
+        }
+
         const partInfo = partsById[String(item.part_id)] || item;
         const avail = Math.max(0, parseInt(partInfo.available ?? 0, 10) || 0);
         const req = Math.max(1, parseInt(item.required ?? 1, 10) || 1);

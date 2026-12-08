@@ -230,6 +230,48 @@
         {% endif %}
     </div>
 
+    {% if kit.kit_sub_assemblies.exists %}
+    <div class="card border-0 shadow-sm rounded-3 bg-body mb-4 overflow-hidden">
+        <div class="card-header bg-transparent border-bottom pt-3 px-4 pb-3">
+            <h2 class="h6 fw-bold text-uppercase text-muted mb-0" style="letter-spacing: 0.05em; font-size: 0.75rem;">
+                <i class="bi bi-boxes me-2 text-custom"></i>Nested Sub-Assemblies ({{ kit.kit_sub_assemblies.count }})
+            </h2>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="table-light border-bottom small text-uppercase text-muted">
+                    <tr>
+                        <th class="ps-4 py-2.5">Assembly #</th>
+                        <th class="py-2.5">Sub-Assembly</th>
+                        <th class="text-center py-2.5">Picked / Required</th>
+                        <th class="text-center pe-4 py-2.5">Status</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for ksa in kit.kit_sub_assemblies.all %}
+                    <tr class="{% if not ksa.is_complete %}table-warning bg-opacity-10{% endif %}">
+                        <td class="ps-4 py-2.5 font-monospace fw-bold">
+                            <a href="{% url 'bom_detail' ksa.sub_assembly.pk %}" class="text-decoration-none text-custom">{{ ksa.sub_assembly.assembly_number }}</a>
+                        </td>
+                        <td class="py-2.5">
+                            <div class="fw-medium">{{ ksa.sub_assembly.name }}</div>
+                        </td>
+                        <td class="text-center py-2.5 font-monospace fw-bold">{{ ksa.quantity_picked }} / {{ ksa.quantity_required }}</td>
+                        <td class="text-center pe-4 py-2.5">
+                            {% if ksa.is_complete %}
+                                <span class="badge bg-success-subtle text-success border border-success-subtle">Complete</span>
+                            {% else %}
+                                <span class="badge bg-warning-subtle text-dark border border-warning-subtle">Need {{ ksa.quantity_remaining }} more</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
+
     {% include "core/_articles_and_tags_card.html" %}
 
 </div>

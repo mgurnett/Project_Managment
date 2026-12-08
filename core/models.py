@@ -181,6 +181,20 @@ class Category(models.Model):
         verbose_name_plural = "Categories"
         ordering = ['prefix', 'name']
 
+    def clean(self):
+        super().clean()
+        if self.prefix and self.prefix.strip():
+            clean_prefix = self.prefix.strip()
+            self.prefix = clean_prefix
+            qs = Category.objects.filter(prefix__iexact=clean_prefix)
+            if self.pk:
+                qs = qs.exclude(pk=self.pk)
+            if qs.exists():
+                existing = qs.first()
+                raise ValidationError({
+                    'prefix': f"Category prefix '{clean_prefix}' is already used by '{existing.name}'. Category prefixes must be unique."
+                })
+
     def get_prefix(self):
         """
         Returns this category's prefix, or inherits from parent if not explicitly set.
@@ -980,13 +994,36 @@ class BOM(models.Model):
     Represents an assembled device, kit, or sub-assembly (e.g. String, Node, Base Station, Tipups).
     Assemblies, kits, and BoMs use the 900 series numbering (e.g. 900-001, 900-002).
     """
+    PRODUCT_LINE_CHOICES = [
+        ('GW_PRODUCT', '910 — GW Products'),
+        ('GW_TOOL', '920 — GW Tools'),
+        ('TOY_PROJECT', '930 — Toys & Projects'),
+        ('SUB_ASSEMBLY', '940 — Sub-Assemblies'),
+        ('FULL_SYSTEM', '950 — Full Systems'),
+    ]
+
+    PRODUCT_LINE_PREFIXES = {
+        'GW_PRODUCT': '910',
+        'GW_TOOL': '920',
+        'TOY_PROJECT': '930',
+        'SUB_ASSEMBLY': '940',
+        'FULL_SYSTEM': '950',
+    }
+
     assembly_number = models.CharField(
         max_length=50,
         unique=True,
         blank=True,
         null=True,
-        verbose_name="Assembly Number (900 Series)",
-        help_text="900-series assembly number (e.g. 900-001). Leave blank to auto-assign."
+        verbose_name="Assembly Number",
+        help_text="Unique 900-series Assembly # (e.g. 910-001, 920-001, 930-001, 940-001, 950-001). Leave blank to auto-assign."
+    )
+    product_line = models.CharField(
+        max_length=25,
+        choices=PRODUCT_LINE_CHOICES,
+        default='GW_PRODUCT',
+        verbose_name="Assembly Category",
+        help_text="910–950 assembly category (separate from Parts Catalog categories)."
     )
     target_assembly_number = models.CharField(
         max_length=50,
@@ -1019,6 +1056,12 @@ class BOM(models.Model):
         blank=True,
         verbose_name="Built Assemblies On Hand",
         help_text="Number of completed assemblies currently in finished goods inventory"
+    )
+    quantity_committed = models.PositiveIntegerField(
+        default=0,
+        blank=True,
+        verbose_name="Committed to Kits",
+        help_text="Number of built assemblies currently committed to picked higher-level kits"
     )
     sale_price = models.DecimalField(
         max_digits=10,
@@ -1080,11 +1123,14 @@ class BOM(models.Model):
         return self.name
 
     @classmethod
-    def generate_next_assembly_number(cls, exclude_pk=None, prefix="910-"):
+    def generate_next_assembly_number(cls, exclude_pk=None, prefix="910"):
         """
-        Generates the next sequential 900-series assembly number (e.g. 900-001, 900-002).
+        Generates the next sequential 900-series assembly number for the given category prefix
+        (e.g. 910-001, 920-001, 930-001, 940-001, 950-001).
         """
-        qs = cls.objects.filter(assembly_number__startswith=prefix)
+        p = (prefix or "910").rstrip('-')
+        full_prefix = f"{p}-"
+        qs = cls.objects.filter(assembly_number__startswith=full_prefix)
         if exclude_pk is not None:
             qs = qs.exclude(pk=exclude_pk)
         existing = qs.values_list('assembly_number', flat=True)
@@ -1092,16 +1138,16 @@ class BOM(models.Model):
         for an in existing:
             if not an:
                 continue
-            suffix = an[len(prefix):]
+            suffix = an[len(full_prefix):]
             if suffix.isdigit():
                 num = int(suffix)
                 if num > highest:
                     highest = num
         next_num = highest + 1
-        candidate = f"{prefix}{next_num:03d}"
+        candidate = f"{full_prefix}{next_num:03d}"
         while cls.objects.filter(assembly_number=candidate).exists():
             next_num += 1
-            candidate = f"{prefix}{next_num:03d}"
+            candidate = f"{full_prefix}{next_num:03d}"
         return candidate
 
     def sync_part(self):
@@ -1209,68 +1255,38 @@ class BOM(models.Model):
 
     def save(self, *args, **kwargs):
         if self.assembly_number:
-            cleaned = self.assembly_number.strip()
-            if cleaned.isdigit():
-                num = int(cleaned)
-                if num >= 900:
-                    self.assembly_number = f"900-{num - 900:03d}" if num > 900 else "900-001"
-                else:
-                    self.assembly_number = f"900-{num:03d}"
-            else:
-                self.assembly_number = cleaned
+            self.assembly_number = self.assembly_number.strip()
         else:
-            self.assembly_number = self.generate_next_assembly_number(exclude_pk=self.pk)
+            prefix = self.PRODUCT_LINE_PREFIXES.get(self.product_line, '910')
+            self.assembly_number = self.generate_next_assembly_number(prefix=prefix, exclude_pk=self.pk)
 
-        if self.target_assembly_part_id:
-            try:
-                if self.target_assembly_part and self.target_assembly_part.part_number:
-                    self.target_assembly_number = self.target_assembly_part.part_number.strip()
-            except Part.DoesNotExist:
-                pass
-        elif not (self.target_assembly_number or '').strip():
-            target_prefix = "940"
-            if self.category_id and self.category and self.category.prefix and self.category.prefix.startswith('91') and len(self.category.prefix) == 3:
-                target_prefix = '94' + self.category.prefix[2]
-            self.target_assembly_number = self.generate_next_target_assembly_number(prefix=target_prefix, exclude_pk=self.pk)
+        if not (self.target_assembly_number or '').strip():
+            self.target_assembly_number = self.assembly_number
         else:
             self.target_assembly_number = self.target_assembly_number.strip()
-            matched_target = Part.objects.filter(part_number=self.target_assembly_number).first()
-            if matched_target:
-                self.target_assembly_part = matched_target
 
         super().save(*args, **kwargs)
-        try:
-            self.sync_part()
-        except Exception:
-            pass
 
     def get_canonical_kit_number(self, kit_category=None):
         """
-        Returns the canonical 92x-NNN Kit Part # for this BoM so identical kits
-        picked from the same BoM always share the same Kit Part # (e.g. BoM 911-002 /
-        Target Assembly 941-002 -> Kit 921-002).
+        Returns the canonical Kit # for this Assembly (e.g. KIT-GW-001, KIT-SUB-001)
+        so identical kits picked for the same Assembly always share the same Kit #.
         """
-        import re
-        tnum = (self.target_assembly_number or '').strip()
-        if tnum:
-            m = re.match(r'^9[345](\d)-(.+)$', tnum)
-            if m:
-                digit, suffix = m.group(1), m.group(2)
-                prefix = kit_category.prefix if (kit_category and kit_category.prefix and kit_category.prefix.startswith('92')) else f"92{digit}"
-                return f"{prefix}-{suffix}"
-        existing_kit = self.kits.exclude(kit_number='').order_by('id').first()
-        if existing_kit:
-            return existing_kit.kit_number
-        kit_prefix = f"{kit_category.prefix}-" if (kit_category and kit_category.prefix) else "920-"
-        return Kit.generate_next_kit_number(prefix=kit_prefix)
+        if self.assembly_number:
+            return f"KIT-{self.assembly_number}"
+        return Kit.generate_next_kit_number(prefix="KIT-")
+
+    @property
+    def quantity_available(self):
+        return max(0, (self.quantity_on_hand or 0) - (self.quantity_committed or 0))
 
     @property
     def total_items_count(self):
-        return self.items.count()
+        return self.items.count() + self.sub_assemblies.count()
 
     @property
     def total_parts_quantity(self):
-        return sum(item.quantity for item in self.items.all())
+        return sum(item.quantity for item in self.items.all()) + sum(sa.quantity for sa in self.sub_assemblies.all())
 
     @property
     def total_cost(self):
@@ -1278,6 +1294,9 @@ class BOM(models.Model):
         for item in self.items.select_related('part'):
             if item.part and item.part.price_per:
                 total += Decimal(str(item.part.price_per)) * Decimal(str(item.quantity))
+        for sa in self.sub_assemblies.select_related('sub_assembly'):
+            if sa.sub_assembly:
+                total += sa.sub_assembly.total_cost * Decimal(str(sa.quantity))
         return total
 
     @property
@@ -1288,7 +1307,11 @@ class BOM(models.Model):
 
     @property
     def sell_price_for_quote(self):
-        """Explicit selling price for Quotes & Invoices (never falls back to BoM build cost)."""
+        """
+        Selling price for Quotes, Invoices, and Parts List.
+        Defaults to BoM build cost (total_cost) when sale_price is blank (None).
+        Explicit values (including $0.00) are always respected.
+        """
         if self.target_assembly_part_id:
             try:
                 if self.target_assembly_part and self.target_assembly_part.sale_price is not None:
@@ -1297,7 +1320,7 @@ class BOM(models.Model):
                 pass
         if self.sale_price is not None:
             return self.sale_price
-        return Decimal('0.00')
+        return self.total_cost
 
     def get_exploded_components(self, multiplier=1, visited=None, recursive=True):
         """
@@ -1806,10 +1829,6 @@ class Kit(models.Model):
         if not self.bom_revision and self.bom_id:
             self.bom_revision = self.bom.revision
         super().save(*args, **kwargs)
-        try:
-            self.sync_part()
-        except Exception:
-            pass
 
     @property
     def target_assembly_number(self):
@@ -1818,28 +1837,32 @@ class Kit(models.Model):
     @property
     def total_required_qty(self):
         items = list(self.kit_items.all())
-        if items:
-            return sum(i.quantity_required for i in items)
-        return sum((i.quantity or 0) for i in self.bom.items.all())
+        subs = list(self.kit_sub_assemblies.all())
+        if items or subs:
+            return sum(i.quantity_required for i in items) + sum(s.quantity_required for s in subs)
+        return sum((i.quantity or 0) for i in self.bom.items.all()) + sum((s.quantity or 0) for s in self.bom.sub_assemblies.all())
 
     @property
     def total_picked_qty(self):
         items = list(self.kit_items.all())
-        if items:
-            return sum(i.quantity_picked for i in items)
-        return sum((i.quantity or 0) for i in self.bom.items.all())
+        subs = list(self.kit_sub_assemblies.all())
+        if items or subs:
+            return sum(i.quantity_picked for i in items) + sum(s.quantity_picked for s in subs)
+        return sum((i.quantity or 0) for i in self.bom.items.all()) + sum((s.quantity or 0) for s in self.bom.sub_assemblies.all())
 
     @property
     def is_fully_picked(self):
         items = list(self.kit_items.all())
-        if not items:
+        subs = list(self.kit_sub_assemblies.all())
+        if not items and not subs:
             return True
-        return all(i.quantity_picked >= i.quantity_required for i in items)
+        return all(i.quantity_picked >= i.quantity_required for i in items) and all(s.quantity_picked >= s.quantity_required for s in subs)
 
     @property
     def short_items_count(self):
         items = list(self.kit_items.all())
-        return sum(1 for i in items if i.quantity_picked < i.quantity_required)
+        subs = list(self.kit_sub_assemblies.all())
+        return sum(1 for i in items if i.quantity_picked < i.quantity_required) + sum(1 for s in subs if s.quantity_picked < s.quantity_required)
 
 
 class KitItem(models.Model):
@@ -1887,6 +1910,84 @@ class KitItem(models.Model):
 
     def __str__(self):
         return f"{self.kit.kit_number}: {self.part.part_number} ({self.quantity_picked}/{self.quantity_required})"
+
+    @property
+    def quantity_remaining(self):
+        return max(0, (self.quantity_required or 0) - (self.quantity_picked or 0))
+
+    @property
+    def is_complete(self):
+        return (self.quantity_picked or 0) >= (self.quantity_required or 0)
+
+
+class BOMSubAssembly(models.Model):
+    """
+    Allows an Assembly's BoM to include another built Assembly directly
+    (e.g., Bin = 1x String + 1x Node; Basic System = 1x Base Station + 2x Bin;
+    or any Assembly including a Sub-Assembly hardware kit), completely separate
+    from the raw Parts catalog.
+    """
+    parent_bom = models.ForeignKey(
+        BOM,
+        on_delete=models.CASCADE,
+        related_name='sub_assemblies',
+        verbose_name="Parent Assembly"
+    )
+    sub_assembly = models.ForeignKey(
+        BOM,
+        on_delete=models.PROTECT,
+        related_name='used_in_assemblies',
+        verbose_name="Sub-Assembly"
+    )
+    quantity = models.PositiveIntegerField(default=1, verbose_name="Qty Required")
+    notes = models.CharField(max_length=255, blank=True, default='', verbose_name="Notes")
+
+    class Meta:
+        verbose_name = "BoM Sub-Assembly"
+        verbose_name_plural = "BoM Sub-Assemblies"
+        unique_together = ('parent_bom', 'sub_assembly')
+        ordering = ['sub_assembly__assembly_number', 'sub_assembly__name']
+
+    def __str__(self):
+        return f"{self.parent_bom.assembly_number} uses {self.quantity}x {self.sub_assembly.assembly_number}"
+
+    @property
+    def subtotal(self):
+        unit_cost = self.sub_assembly.total_cost if self.sub_assembly_id else Decimal('0.00')
+        return (unit_cost or Decimal('0.00')) * (self.quantity or 0)
+
+    def clean(self):
+        super().clean()
+        if self.parent_bom_id and self.sub_assembly_id and self.parent_bom_id == self.sub_assembly_id:
+            raise ValidationError("An assembly cannot include itself as a sub-assembly.")
+
+
+class KitSubAssembly(models.Model):
+    """
+    Tracks picked/committed quantities of nested Sub-Assemblies for a Picked Kit.
+    """
+    kit = models.ForeignKey(
+        Kit,
+        on_delete=models.CASCADE,
+        related_name='kit_sub_assemblies',
+        verbose_name="Kit"
+    )
+    sub_assembly = models.ForeignKey(
+        BOM,
+        on_delete=models.PROTECT,
+        related_name='kit_sub_allocations',
+        verbose_name="Sub-Assembly"
+    )
+    quantity_required = models.PositiveIntegerField(default=1, verbose_name="Qty Required")
+    quantity_picked = models.PositiveIntegerField(default=0, verbose_name="Qty Picked")
+
+    class Meta:
+        verbose_name = "Kit Sub-Assembly"
+        verbose_name_plural = "Kit Sub-Assemblies"
+        ordering = ['sub_assembly__assembly_number', 'id']
+
+    def __str__(self):
+        return f"{self.kit.kit_number}: {self.sub_assembly.assembly_number} ({self.quantity_picked}/{self.quantity_required})"
 
     @property
     def quantity_remaining(self):
@@ -2027,8 +2128,8 @@ class Assembly(models.Model):
                 pass
         if self.bom_id:
             try:
-                if self.bom and self.bom.sale_price is not None:
-                    return self.bom.sale_price
+                if self.bom:
+                    return self.bom.sell_price_for_quote
             except BOM.DoesNotExist:
                 pass
         return Decimal('0.00')
@@ -2124,14 +2225,12 @@ class Assembly(models.Model):
     def save(self, *args, **kwargs):
         is_new = self.pk is None
         old_status = None
-        old_part = None
         if not is_new:
-            prev = Assembly.objects.select_related('part').filter(pk=self.pk).first()
+            prev = Assembly.objects.filter(pk=self.pk).values('status').first()
             if prev:
-                old_status = prev.status
-                old_part = prev.part
+                old_status = prev['status']
         if not self.assembly_number or not self.assembly_number.strip():
-            self.assembly_number = self.generate_next_number(self.assembly_type)
+            self.assembly_number = (self.bom.assembly_number if self.bom_id and self.bom else None) or self.generate_next_number(self.assembly_type)
         else:
             self.assembly_number = self.assembly_number.strip()
         super().save(*args, **kwargs)
@@ -2144,10 +2243,11 @@ class Assembly(models.Model):
                 qty_delta = -1
             elif old_status != 'BUILT' and self.status == 'BUILT':
                 qty_delta = 1
-        try:
-            self.sync_part(qty_delta=qty_delta, old_part=old_part)
-        except Exception:
-            pass
+        if qty_delta and self.bom_id:
+            bom_obj = BOM.objects.filter(pk=self.bom_id).first()
+            if bom_obj:
+                new_oh = max(0, (bom_obj.quantity_on_hand or 0) + qty_delta)
+                BOM.objects.filter(pk=bom_obj.pk).update(quantity_on_hand=new_oh)
 
 
 class Order(models.Model):

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Assemblies (930 / 940 / 950) | Inventory Manager{% endblock %}
+{% block title %}Assemblies &amp; BoMs | Inventory Manager{% endblock %}
 {% block breadcrumb %}Assemblies{% endblock %}
 
 {% block content %}
@@ -8,23 +8,20 @@
 
     <div class="d-flex flex-column flex-md-row justify-content-between align-items-start align-items-md-center gap-3 mb-4 pb-2">
         <div>
-            <h1 class="h3 fw-bold mb-1">Assemblies (930 / 940 / 950 Series)</h1>
-            <p class="text-muted small mb-0">Create a <code>930+</code> Assembly Part first, tie a BoM to it, pick Kits, and build them to increase stock and assign serial numbers.</p>
+            <h1 class="h3 fw-bold mb-1">Assemblies &amp; Products</h1>
+            <p class="text-muted small mb-0">Separate from raw Parts. Create an Assembly, define its BoM (parts &amp; sub-assemblies), pick Kits, and build them into stock.</p>
         </div>
         <div class="d-flex align-items-center gap-2 flex-wrap">
-            <a href="{% url 'bom_list' %}" class="btn btn-outline-secondary btn-sm">
-                <i class="bi bi-diagram-3 me-1"></i>BoMs
-            </a>
             <a href="{% url 'kit_list' %}" class="btn btn-outline-secondary btn-sm">
-                <i class="bi bi-box-seam me-1"></i>Kits
+                <i class="bi bi-box-seam me-1"></i>Picked Kits
             </a>
-            <a href="{% url 'part_create' %}" class="btn btn-custom btn-sm fw-semibold shadow-sm">
-                <i class="bi bi-plus-circle me-1"></i>New Assembly Part (930+)
+            <a href="{% url 'bom_create' %}" class="btn btn-custom btn-sm fw-semibold shadow-sm">
+                <i class="bi bi-plus-circle me-1"></i>New Assembly
             </a>
         </div>
     </div>
 
-    <!-- Convert Picked Kit to Built Assembly -->
+    <!-- Build Picked Kit into Assembly -->
     <div class="card border-0 shadow-sm rounded-3 bg-body mb-4">
         <div class="card-header bg-transparent border-0 pt-3 px-4 pb-1">
             <h2 class="h6 fw-bold text-uppercase text-muted mb-0" style="letter-spacing: 0.05em; font-size: 0.75rem;">
@@ -34,34 +31,22 @@
         <div class="card-body p-4 pt-2">
             <form method="post" action="{% url 'assembly_build' %}" class="row g-2 align-items-end">
                 {% csrf_token %}
-                <div class="col-12 col-md-4">
-                    <label class="form-label small fw-semibold mb-1">Picked Kit (920) <span class="text-danger">*</span></label>
+                <div class="col-12 col-md-6">
+                    <label class="form-label small fw-semibold mb-1">Picked Kit <span class="text-danger">*</span></label>
                     <select name="kit" id="asmKitSelect" class="form-select form-select-sm" required>
-                        <option value="">-- Select Picked Kit --</option>
+                        <option value="">-- Select Picked Kit to Build --</option>
                         {% for k in picked_kits %}
-                            <option value="{{ k.pk }}" data-target-asm="{{ k.target_assembly_number|default:'' }}" {% if preselected_kit_id == k.pk %}selected{% endif %}>
-                                {{ k.kit_number }} &mdash; {{ k.bom.name }} (Rev {{ k.bom_revision }}){% if k.target_assembly_number %} &rarr; {{ k.target_assembly_number }}{% endif %}
+                            <option value="{{ k.pk }}" {% if preselected_kit_id == k.pk %}selected{% endif %}>
+                                {{ k.kit_number }} &mdash; {{ k.bom.name }} ({{ k.bom.assembly_number }}, Rev {{ k.bom_revision }})
                             </option>
                         {% endfor %}
                     </select>
                 </div>
-                <div class="col-6 col-md-2">
-                    <label class="form-label small fw-semibold mb-1">Category (930+)</label>
-                    <select name="category" class="form-select form-select-sm" id="asmCategorySelect">
-                        {% for cat in assembly_categories %}
-                            <option value="{{ cat.pk }}" data-prefix="{{ cat.prefix }}" {% if cat.prefix == '940' %}selected{% endif %}>[{{ cat.prefix }}] {{ cat.name }}</option>
-                        {% endfor %}
-                    </select>
-                </div>
-                <div class="col-6 col-md-2">
-                    <label class="form-label small fw-semibold mb-1">Assembly Part #</label>
-                    <input type="text" name="assembly_number" id="asmNumInput" class="form-control form-control-sm font-monospace" placeholder="Auto">
-                </div>
-                <div class="col-6 col-md-2">
+                <div class="col-6 col-md-3">
                     <label class="form-label small fw-semibold mb-1">Serial # (Optional)</label>
                     <input type="text" name="serial_number" id="asmSerialInput" class="form-control form-control-sm font-monospace" placeholder="e.g. SN-001">
                 </div>
-                <div class="col-6 col-md-2">
+                <div class="col-6 col-md-3">
                     <button type="submit" class="btn btn-custom btn-sm w-100 fw-semibold">
                         <i class="bi bi-hammer me-1"></i>Build Assembly
                     </button>
@@ -75,13 +60,13 @@
         <div class="card-body p-3">
             <form method="get" class="row g-2 align-items-center">
                 <div class="col-12 col-md-4">
-                    <input type="text" name="q" class="form-control form-control-sm" placeholder="Search assembly part #, name, or description..." value="{{ current_q }}">
+                    <input type="text" name="q" class="form-control form-control-sm" placeholder="Search assembly #, name, or description..." value="{{ current_q }}">
                 </div>
                 <div class="col-6 col-md-3">
-                    <select name="type" class="form-select form-select-sm">
-                        <option value="">All Categories (930 / 940 / 950)</option>
-                        {% for val, label in assembly_types %}
-                            <option value="{{ val }}" {% if current_type == val %}selected{% endif %}>{{ label }}</option>
+                    <select name="product_line" class="form-select form-select-sm" onchange="this.form.submit()">
+                        <option value="">All Assembly Categories</option>
+                        {% for val, label in product_line_choices %}
+                            <option value="{{ val }}" {% if current_product_line == val %}selected{% endif %}>{{ label }}</option>
                         {% endfor %}
                     </select>
                 </div>
@@ -95,7 +80,7 @@
                 </div>
                 <div class="col-auto d-flex gap-1">
                     <button type="submit" class="btn btn-sm btn-outline-custom">Filter</button>
-                    {% if current_q or current_type or show_archived %}
+                    {% if current_q or current_product_line or show_archived %}
                         <a href="{% url 'assembly_list' %}" class="btn btn-sm btn-outline-secondary">Clear</a>
                     {% endif %}
                 </div>
@@ -103,44 +88,45 @@
         </div>
     </div>
 
-    <!-- Primary Assemblies Table (930 / 940 / 950 Parts) -->
+    <!-- Assemblies Table -->
     <div class="card border-0 shadow-sm rounded-3 bg-body mb-4 overflow-hidden">
         <div class="card-header bg-transparent border-bottom pt-3 px-4 pb-2 d-flex justify-content-between align-items-center">
             <h2 class="h6 fw-bold text-uppercase text-muted mb-0" style="letter-spacing: 0.05em; font-size: 0.75rem;">
-                <i class="bi bi-boxes me-2 text-custom"></i>Assembly Parts Catalog (930 / 940 / 950)
+                <i class="bi bi-boxes me-2 text-custom"></i>Assemblies Catalog
             </h2>
-            <span class="badge bg-light text-muted border">{{ assembly_parts|length }} assembl{{ assembly_parts|length|pluralize:"y,ies" }}</span>
+            <span class="badge bg-light text-muted border">{{ assembly_defs|length }} assembl{{ assembly_defs|length|pluralize:"y,ies" }}</span>
         </div>
         <div class="table-responsive">
             <table class="table table-hover align-middle mb-0">
                 <thead class="table-light border-bottom small text-uppercase text-muted">
                     <tr>
-                        <th class="ps-4 py-3">Part #</th>
+                        <th class="ps-4 py-3">Assembly #</th>
                         <th class="py-3">Assembly Name</th>
-                        <th class="py-3">Category</th>
+                        <th class="py-3">Assembly Category</th>
                         <th class="text-center py-3">Built On Hand</th>
                         <th class="text-end py-3">Sell Price</th>
-                        <th class="py-3">Linked BoM</th>
+                        <th class="text-center py-3">BoM Recipe</th>
                         <th class="text-center py-3">Active Kits</th>
                         <th class="text-end pe-4 py-3">Actions</th>
                     </tr>
                 </thead>
                 <tbody>
-                    {% for ap in assembly_parts %}
-                    <tr class="{% if ap.is_archived %}table-secondary bg-opacity-25 text-muted{% endif %}">
+                    {% for asm in assembly_defs %}
+                    <tr class="{% if asm.is_archived %}table-secondary bg-opacity-25 text-muted{% endif %}">
                         <td class="ps-4 py-3 font-monospace fw-bold">
-                            <a href="{% url 'part_detail' ap.pk %}" class="badge {% if ap.is_archived %}bg-secondary-subtle text-secondary{% else %}bg-primary-subtle text-primary border-primary-subtle{% endif %} border text-decoration-none px-2.5 py-1">
-                                {{ ap.part_number }}
+                            <a href="{% url 'bom_detail' asm.pk %}" class="badge {% if asm.is_archived %}bg-secondary-subtle text-secondary{% else %}bg-primary-subtle text-primary border-primary-subtle{% endif %} border text-decoration-none px-2.5 py-1">
+                                {{ asm.assembly_number }}
                             </a>
+                            <div class="small text-muted mt-1" style="font-size: 0.7rem;">Rev {{ asm.revision }}</div>
                         </td>
                         <td class="py-3">
-                            <a href="{% url 'part_detail' ap.pk %}" class="fw-bold text-decoration-none {% if ap.is_archived %}text-muted{% else %}text-custom{% endif %}">{{ ap.name|default:ap.description }}</a>
-                            {% if ap.is_archived %}
+                            <a href="{% url 'bom_detail' asm.pk %}" class="fw-bold text-decoration-none {% if asm.is_archived %}text-muted{% else %}text-custom{% endif %}">{{ asm.name }}</a>
+                            {% if asm.is_archived %}
                                 <span class="badge bg-secondary-subtle text-secondary border ms-1 small">Archived</span>
                             {% endif %}
-                            {% if ap.built_units_list %}
+                            {% if asm.built_units_list %}
                                 <div class="small text-muted mt-1">
-                                    {% for u in ap.built_units_list|slice:":3" %}
+                                    {% for u in asm.built_units_list|slice:":4" %}
                                         {% if u.serial_number %}
                                             <span class="badge bg-light text-body border font-monospace me-1" style="font-size: 0.7rem;">SN: {{ u.serial_number }}</span>
                                         {% endif %}
@@ -149,35 +135,30 @@
                             {% endif %}
                         </td>
                         <td class="py-3 small">
-                            {% if ap.category %}
-                                <span class="badge bg-secondary-subtle text-secondary border">[{{ ap.category.prefix }}] {{ ap.category.name }}</span>
-                            {% else %}
-                                &mdash;
-                            {% endif %}
+                            <span class="badge bg-secondary-subtle text-secondary border">{{ asm.get_product_line_display }}</span>
                         </td>
                         <td class="text-center py-3 font-monospace fw-bold">
-                            <span class="badge {% if ap.quantity_on_hand > 0 %}bg-success-subtle text-success border border-success-subtle{% else %}bg-secondary-subtle text-secondary border{% endif %} px-2.5 py-1">
-                                {{ ap.quantity_on_hand }}
+                            <span class="badge {% if asm.quantity_on_hand > 0 %}bg-success-subtle text-success border border-success-subtle{% else %}bg-secondary-subtle text-secondary border{% endif %} px-2.5 py-1">
+                                {{ asm.quantity_on_hand }}
                             </span>
-                        </td>
-                        <td class="text-end py-3 font-monospace fw-bold text-success">
-                            {% if ap.effective_sell_price is not None %}${{ ap.effective_sell_price|floatformat:2 }}{% else %}<span class="text-muted fw-normal">&mdash;</span>{% endif %}
-                        </td>
-                        <td class="py-3 small">
-                            {% if ap.linked_bom %}
-                                <a href="{% url 'bom_detail' ap.linked_bom.pk %}" class="font-monospace fw-semibold text-decoration-none">
-                                    {{ ap.linked_bom.assembly_number }}
-                                </a>
-                                <span class="text-muted">(Rev {{ ap.linked_bom.revision }})</span>
-                            {% else %}
-                                <a href="{% url 'bom_create' %}?target_part={{ ap.pk }}" class="btn btn-sm btn-outline-primary py-0 px-2 fw-semibold">
-                                    <i class="bi bi-plus-circle me-1"></i>Create BoM
-                                </a>
+                            {% if asm.quantity_committed %}
+                                <div class="small text-warning-emphasis mt-1" style="font-size: 0.7rem;">{{ asm.quantity_available }} avail</div>
                             {% endif %}
                         </td>
+                        <td class="text-end py-3 font-monospace fw-bold text-success">
+                            ${{ asm.sell_price_for_quote|floatformat:2 }}
+                            {% if asm.sale_price is None %}
+                                <div class="small text-muted fw-normal" style="font-size: 0.68rem;">Build Cost</div>
+                            {% endif %}
+                        </td>
+                        <td class="text-center py-3 small">
+                            <a href="{% url 'bom_detail' asm.pk %}" class="badge bg-info-subtle text-info border border-info-subtle text-decoration-none px-2 py-1">
+                                {{ asm.items.count }} part{{ asm.items.count|pluralize }}{% if asm.sub_assemblies.count %} + {{ asm.sub_assemblies.count }} sub{% endif %}
+                            </a>
+                        </td>
                         <td class="text-center py-3">
-                            {% if ap.active_kits_count %}
-                                <span class="badge bg-warning-subtle text-dark border border-warning-subtle font-monospace">{{ ap.active_kits_count }} Picked</span>
+                            {% if asm.active_kits_count %}
+                                <span class="badge bg-warning-subtle text-dark border border-warning-subtle font-monospace">{{ asm.active_kits_count }} Picked</span>
                             {% else %}
                                 <span class="text-muted small">0</span>
                             {% endif %}
@@ -185,23 +166,21 @@
                         <td class="text-end pe-4 py-3">
                             <div class="d-inline-flex align-items-center gap-1">
                                 <div class="btn-group btn-group-sm">
-                                    <a href="{% url 'part_detail' ap.pk %}" class="btn btn-outline-secondary" title="View Assembly, Serial #s &amp; History">View</a>
-                                    {% if not ap.is_archived %}
-                                        {% if ap.linked_bom %}
-                                            <a href="{% url 'kit_list' %}?bom={{ ap.linked_bom.pk }}" class="btn btn-outline-primary" title="Pick Kit from BoM">Pick Kit</a>
-                                        {% endif %}
-                                        <a href="{% url 'quote_create' %}?part={{ ap.pk }}" class="btn btn-outline-success" title="Create Quote">Quote</a>
+                                    <a href="{% url 'bom_detail' asm.pk %}" class="btn btn-outline-secondary" title="Open BoM &amp; Serial Numbers">BoM</a>
+                                    {% if not asm.is_archived %}
+                                        <a href="{% url 'kit_list' %}?bom={{ asm.pk }}" class="btn btn-outline-primary" title="Pick Kit">Pick Kit</a>
+                                        <a href="{% url 'quote_create' %}?bom={{ asm.pk }}" class="btn btn-outline-success" title="Create Quote">Quote</a>
                                     {% endif %}
                                 </div>
-                                <form method="post" action="{% url 'part_toggle_archive' ap.pk %}" class="d-inline">
+                                <form method="post" action="{% url 'bom_toggle_archive' asm.pk %}" class="d-inline">
                                     {% csrf_token %}
                                     <input type="hidden" name="next" value="{{ request.get_full_path }}">
-                                    {% if ap.is_archived %}
+                                    {% if asm.is_archived %}
                                         <button type="submit" class="btn btn-sm btn-outline-success" title="Restore from archive">
                                             <i class="bi bi-arrow-counterclockwise"></i>
                                         </button>
                                     {% else %}
-                                        <button type="submit" class="btn btn-sm btn-outline-secondary" title="Archive one-off assembly" onclick="return confirm('Archive {{ ap.part_number }} ({{ ap.name|escapejs }})? It will be hidden unless Show Archived is checked.');">
+                                        <button type="submit" class="btn btn-sm btn-outline-secondary" title="Archive one-off assembly" onclick="return confirm('Archive {{ asm.assembly_number }} ({{ asm.name|escapejs }})?');">
                                             <i class="bi bi-archive"></i>
                                         </button>
                                     {% endif %}
@@ -212,7 +191,7 @@
                     {% empty %}
                     <tr>
                         <td colspan="8" class="text-center py-5 text-muted">
-                            No 930/940/950 Assembly Parts yet. Click <strong>New Assembly Part (930+)</strong> above to create your first assembly!
+                            No assemblies yet. Click <strong>New Assembly</strong> above to create your first assembly!
                         </td>
                     </tr>
                     {% endfor %}
@@ -221,7 +200,7 @@
         </div>
     </div>
 
-    <!-- Built Units & Serial Numbers Log -->
+    <!-- Built Units & Serial Number Log -->
     {% if assemblies %}
     <div class="card border-0 shadow-sm rounded-3 bg-body overflow-hidden">
         <div class="card-header bg-transparent border-bottom pt-3 px-4 pb-2 d-flex justify-content-between align-items-center">
@@ -233,47 +212,40 @@
             <table class="table table-hover align-middle mb-0">
                 <thead class="table-light border-bottom small text-uppercase text-muted">
                     <tr>
-                        <th class="ps-4 py-2.5">Assembly Part #</th>
+                        <th class="ps-4 py-2.5">Assembly #</th>
                         <th class="py-2.5">Serial #</th>
                         <th class="py-2.5">Name</th>
-                        <th class="py-2.5">Source Kit / BoM</th>
                         <th class="text-center py-2.5">Status</th>
+                        <th class="py-2.5">Built On</th>
                         <th class="text-end pe-4 py-2.5">Details</th>
                     </tr>
                 </thead>
                 <tbody>
-                    {% for asm in assemblies %}
+                    {% for unit in assemblies %}
                     <tr>
                         <td class="ps-4 py-2.5 font-monospace fw-bold">
-                            <a href="{% url 'assembly_detail' asm.pk %}" class="badge bg-primary-subtle text-primary border border-primary-subtle text-decoration-none px-2 py-1">
-                                {{ asm.assembly_number }}
+                            <a href="{% url 'assembly_detail' unit.pk %}" class="badge bg-primary-subtle text-primary border border-primary-subtle text-decoration-none px-2 py-1">
+                                {{ unit.assembly_number }}
                             </a>
                         </td>
                         <td class="py-2.5 font-monospace small">
-                            {% if asm.serial_number %}{{ asm.serial_number }}{% else %}<span class="text-muted">&mdash;</span>{% endif %}
+                            {% if unit.serial_number %}{{ unit.serial_number }}{% else %}<span class="text-muted">&mdash;</span>{% endif %}
                         </td>
                         <td class="py-2.5 fw-semibold">
-                            <a href="{% url 'assembly_detail' asm.pk %}" class="text-decoration-none text-custom">{{ asm.name }}</a>
-                        </td>
-                        <td class="py-2.5 small">
-                            {% if asm.kit %}
-                                <a href="{% url 'kit_detail' asm.kit.pk %}" class="font-monospace text-decoration-none">{{ asm.kit.kit_number }}</a>
-                            {% endif %}
-                            {% if asm.bom %}
-                                <span class="text-muted">({{ asm.bom.assembly_number }})</span>
-                            {% endif %}
+                            <a href="{% url 'assembly_detail' unit.pk %}" class="text-decoration-none text-custom">{{ unit.name }}</a>
                         </td>
                         <td class="text-center py-2.5">
-                            {% if asm.status == 'BUILT' %}
+                            {% if unit.status == 'BUILT' %}
                                 <span class="badge bg-success-subtle text-success border border-success-subtle">Built / In Stock</span>
-                            {% elif asm.status == 'CONSUMED' %}
-                                <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">Converted to Part</span>
+                            {% elif unit.status == 'CONSUMED' %}
+                                <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">Used in Parent Assembly</span>
                             {% else %}
-                                <span class="badge bg-secondary-subtle text-secondary border">{{ asm.get_status_display }}</span>
+                                <span class="badge bg-secondary-subtle text-secondary border">{{ unit.get_status_display }}</span>
                             {% endif %}
                         </td>
+                        <td class="py-2.5 small text-muted">{{ unit.created_at|date:"M d, Y" }}</td>
                         <td class="text-end pe-4 py-2.5">
-                            <a href="{% url 'assembly_detail' asm.pk %}" class="btn btn-sm btn-outline-secondary py-0 px-2">View</a>
+                            <a href="{% url 'assembly_detail' unit.pk %}" class="btn btn-sm btn-outline-secondary py-0 px-2">View</a>
                         </td>
                     </tr>
                     {% endfor %}
@@ -284,35 +256,4 @@
     {% endif %}
 
 </div>
-{% endblock %}
-
-{% block extra_js %}
-<script>
-document.addEventListener('DOMContentLoaded', function() {
-    const kitSel = document.getElementById('asmKitSelect');
-    const catSel = document.getElementById('asmCategorySelect');
-    const numInput = document.getElementById('asmNumInput');
-    function syncFromKit() {
-        if (!kitSel) return;
-        const opt = kitSel.options[kitSel.selectedIndex];
-        const targetAsm = opt ? (opt.getAttribute('data-target-asm') || '') : '';
-        if (targetAsm) {
-            if (numInput) numInput.value = targetAsm;
-            const prefix = targetAsm.split('-')[0];
-            if (catSel && prefix) {
-                for (let i = 0; i < catSel.options.length; i++) {
-                    if (catSel.options[i].getAttribute('data-prefix') === prefix) {
-                        catSel.selectedIndex = i;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if (kitSel) {
-        kitSel.addEventListener('change', syncFromKit);
-        if (kitSel.value) syncFromKit();
-    }
-});
-</script>
 {% endblock %}

@@ -259,17 +259,17 @@
                     <span>Orders</span>
                 </a>
 
-                <a href="{% url 'assembly_list' %}" class="nav-link-custom {% if 'assemblies' in request.path %}active{% endif %}" title="Assemblies (930 / 940 / 950 Series)">
+                <a href="{% url 'assembly_list' %}" class="nav-link-custom {% if 'assemblies' in request.path or 'boms' in request.path and request.resolver_match.url_name != 'bom_create' %}active{% endif %}" title="Assemblies &amp; Bills of Materials">
                     <i class="bi bi-tools"></i>
                     <span>Assemblies</span>
                 </a>
 
-                <a href="{% url 'bom_list' %}" class="nav-link-custom nav-sub-link {% if 'boms' in request.path and 'kit' not in request.path %}active{% endif %}" title="Bills of Materials (BoMs) Pick Recipes">
-                    <i class="bi bi-diagram-3"></i>
-                    <span>BoMs</span>
+                <a href="{% url 'bom_create' %}" class="nav-link-custom nav-sub-link {% if request.resolver_match.url_name == 'bom_create' %}active{% endif %}" title="Create New Assembly &amp; BoM">
+                    <i class="bi bi-plus-circle"></i>
+                    <span>New Assembly</span>
                 </a>
 
-                <a href="{% url 'kit_list' %}" class="nav-link-custom nav-sub-link {% if 'kits' in request.path %}active{% endif %}" title="Serialized Kits (920 Series)">
+                <a href="{% url 'kit_list' %}" class="nav-link-custom nav-sub-link {% if 'kits' in request.path %}active{% endif %}" title="Picked Kits (Work-in-Progress)">
                     <i class="bi bi-box-seam"></i>
                     <span>Kits</span>
                 </a>

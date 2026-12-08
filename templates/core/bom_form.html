@@ -21,9 +21,9 @@
     <div class="d-flex justify-content-between align-items-center mb-4 pb-2">
         <div>
             <h1 class="h3 fw-bold mb-1 text-custom">
-                {% if form.instance.pk %}Edit Bill of Materials: {{ form.instance.name }}{% else %}Create Bill of Materials (BoM){% endif %}
+                {% if form.instance.pk %}Edit Assembly: {{ form.instance.name }}{% else %}New Assembly{% endif %}
             </h1>
-            <p class="text-muted small mb-0">Define a 910-series BoM recipe listing the component parts required to pick a kit.</p>
+            <p class="text-muted small mb-0">Define a 900-series Assembly (910&ndash;950), its Sell Price, and the components required to pick a kit.</p>
         </div>
         <a href="{% url 'bom_list' %}" class="btn btn-outline-secondary btn-sm">
             <i class="bi bi-x-lg me-1"></i> Cancel
@@ -56,28 +56,26 @@
             <div class="card-body p-4">
                 <div class="row g-3">
                     <div class="col-12 col-md-4">
-                        <label class="form-label small fw-semibold">BoM Category (910 Series)</label>
-                        {{ form.category }}
-                        <div class="form-text small">Only 910-series BoM categories.</div>
+                        <label class="form-label small fw-semibold">Assembly Category (910&ndash;950)</label>
+                        {{ form.product_line }}
+                        <div class="form-text small">Separate from Parts Catalog categories.</div>
                     </div>
                     <div class="col-12 col-md-4">
-                        <label class="form-label small fw-semibold">910-Series BoM #</label>
-                        {{ form.assembly_number }}
-                        <div class="form-text small">Auto-assigned if blank.</div>
+                        <label class="form-label small fw-semibold">Assembly #</label>
+                        <div class="input-group">
+                            <span class="input-group-text font-monospace fw-bold text-primary" id="bomPrefixAddon">910-</span>
+                            {{ form.assembly_number }}
+                        </div>
+                        <div class="form-text small">Enter just the number (e.g. 001), or leave blank to auto-assign.</div>
                     </div>
                     <div class="col-12 col-md-4">
-                        <label class="form-label small fw-semibold">BoM Name <span class="text-danger">*</span></label>
+                        <label class="form-label small fw-semibold text-success">Sell Price ($)</label>
+                        {{ form.sale_price }}
+                        <div class="form-text small">Defaults to Build Cost if blank (editable anytime, $0 allowed).</div>
+                    </div>
+                    <div class="col-12">
+                        <label class="form-label small fw-semibold">Assembly Name <span class="text-danger">*</span></label>
                         {{ form.name }}
-                    </div>
-                    <div class="col-12 col-md-6">
-                        <label class="form-label small fw-semibold text-success">Target Assembly Part (930 / 940 / 950)</label>
-                        {{ form.target_assembly_part }}
-                        <div class="form-text small">Link this BoM to the 930+ Assembly Part it builds. Building kits will increment that part's On-Hand stock.</div>
-                    </div>
-                    <div class="col-12 col-md-6">
-                        <label class="form-label small fw-semibold">Target Assembly Part #</label>
-                        {{ form.target_assembly_number }}
-                        <div class="form-text small">Auto-filled from the selected Assembly Part above (or auto-generated if none selected).</div>
                     </div>
                     <div class="col-12">
                         <label class="form-label small fw-semibold">Description</label>
@@ -162,12 +160,23 @@
                             <tr class="bom-item-row">
                                 <td class="ps-4 py-2">
                                     <select name="item_part[]" class="form-select form-select-sm">
-                                        <option value="">-- Select Component Part --</option>
-                                        {% for p in all_parts %}
-                                            <option value="{{ p.pk }}">
-                                                {{ p.part_number }} &mdash; {{ p.name|default:p.description|truncatechars:45 }} (On Hand: {{ p.quantity_on_hand }}){% if p.superseded_by %} [Superseded by {{ p.superseded_by.part_number }}]{% endif %}
-                                            </option>
-                                        {% endfor %}
+                                        <option value="">-- Select Part or Assembly --</option>
+                                        <optgroup label="Parts (100–899)">
+                                            {% for p in all_parts %}
+                                                <option value="{{ p.pk }}">
+                                                    {{ p.part_number }} &mdash; {{ p.name|default:p.description|truncatechars:45 }} (On Hand: {{ p.quantity_on_hand }}){% if p.superseded_by %} [Superseded by {{ p.superseded_by.part_number }}]{% endif %}
+                                                </option>
+                                            {% endfor %}
+                                        </optgroup>
+                                        {% if available_boms %}
+                                        <optgroup label="Assemblies / Sub-Assemblies (910–950)">
+                                            {% for sb in available_boms %}
+                                                <option value="bom:{{ sb.pk }}">
+                                                    {{ sb.assembly_number }} &mdash; {{ sb.name }} (Built Avail: {{ sb.quantity_available }})
+                                                </option>
+                                            {% endfor %}
+                                        </optgroup>
+                                        {% endif %}
                                     </select>
                                 </td>
                                 <td class="py-2">
@@ -415,22 +424,36 @@ document.addEventListener('DOMContentLoaded', function() {
 {% endif %}
 <script>
 document.addEventListener('DOMContentLoaded', function() {
-    const catSelect = document.getElementById('id_bom_category');
+    const plSelect = document.getElementById('id_bom_product_line');
+    const prefixAddon = document.getElementById('bomPrefixAddon');
     const bomNumInput = document.querySelector('input[name="assembly_number"]');
-    if (!catSelect || !bomNumInput) return;
+    const plMeta = {{ product_line_meta_json|default:"{}"|safe }};
+    const isCreate = {% if form.instance.pk %}false{% else %}true{% endif %};
+    let userEditedNum = false;
 
-    catSelect.addEventListener('change', function() {
-        const catId = this.value;
-        if (!catId) return;
-        fetch(`/categories/${catId}/next-part-number/`)
-            .then(res => res.json())
-            .then(data => {
-                if (data.status === 'ok' && data.next_part_number) {
-                    bomNumInput.value = data.next_part_number;
-                }
-            })
-            .catch(() => {});
-    });
+    if (bomNumInput) {
+        bomNumInput.addEventListener('input', function() {
+            userEditedNum = true;
+        });
+    }
+
+    function syncPrefix(updateSuffix) {
+        if (!plSelect) return;
+        const info = plMeta[plSelect.value];
+        if (info && prefixAddon) {
+            prefixAddon.textContent = info.prefix + '-';
+        }
+        if (updateSuffix && isCreate && !userEditedNum && info && bomNumInput) {
+            bomNumInput.value = info.next_suffix;
+        }
+    }
+
+    if (plSelect) {
+        syncPrefix(false);
+        plSelect.addEventListener('change', function() {
+            syncPrefix(true);
+        });
+    }
 });
 </script>
 {% endblock %}

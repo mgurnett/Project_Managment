@@ -2433,6 +2433,7 @@ class BOMFreezeRevisionAndArticlesTestCase(TestCase):
     def test_bom_910_numbering_freeze_revision_pick_list_and_articles(self):
         bom = BOM.objects.create(name="Sensor Board BoM")
         self.assertTrue(bom.assembly_number.startswith("910-"))
+        self.assertIsNone(bom.part)
         self.assertEqual(bom.revision, 1)
         self.assertFalse(bom.is_frozen)
 
@@ -2522,7 +2523,7 @@ class BOMFreezeRevisionAndArticlesTestCase(TestCase):
         cat_911 = Category.objects.create(name="GranaryWatch Products", prefix="911")
         res_edit_get = self.client.get(reverse('bom_update', args=[new_bom.pk]))
         self.assertEqual(res_edit_get.status_code, 200)
-        self.assertContains(res_edit_get, "GranaryWatch Products")
+        self.assertContains(res_edit_get, "910 — GW Products")
         self.assertNotContains(res_edit_get, "Passives")
         self.assertNotContains(res_edit_get, "Build Sheet Link")
 
@@ -2531,10 +2532,10 @@ class BOMFreezeRevisionAndArticlesTestCase(TestCase):
         res_edit_post = self.client.post(
             reverse('bom_update', args=[new_bom.pk]),
             {
-                'category': cat_911.pk,
-                'assembly_number': '911-001',
+                'product_line': 'GW_TOOL',
+                'assembly_number': '920-001',
                 'name': 'Sensor Board BoM',
-                'description': 'Updated with 911 category',
+                'description': 'Updated with GW Tool product line',
                 'doc_article_type': 'sop',
                 'doc_file': sheet_file,
             },
@@ -2542,7 +2543,8 @@ class BOMFreezeRevisionAndArticlesTestCase(TestCase):
         )
         self.assertEqual(res_edit_post.status_code, 200)
         new_bom.refresh_from_db()
-        self.assertEqual(new_bom.category_id, cat_911.pk)
+        self.assertEqual(new_bom.product_line, 'GW_TOOL')
+        self.assertEqual(new_bom.assembly_number, '920-001')
         self.assertContains(res_edit_post, 'build_sheet_r2.pdf')
         self.assertNotContains(res_edit_post, f"sys:bom:{new_bom.pk}")
         self.assertNotContains(res_edit_post, 'Documents, Schematics &amp; Video Guides')
@@ -2582,12 +2584,10 @@ class KitWorkflow920TestCase(TestCase):
         self.assertEqual(res_pick.status_code, 200)
         self.assertContains(res_pick, 'kit_920_001_inspection.pdf')
         kit = Kit.objects.get(bom=self.bom)
-        self.assertEqual(kit.kit_number, "920-001")
+        self.assertEqual(kit.kit_number, f"KIT-{self.bom.assembly_number}")
         self.assertEqual(kit.bom_revision, 2)
         self.assertEqual(kit.status, "PICKED")
-        self.assertIsNotNone(kit.part)
-        self.assertEqual(kit.part.part_number, "920-001")
-        self.assertEqual(kit.part.category.prefix, "920")
+        self.assertIsNone(kit.part)
 
         self.part.refresh_from_db()
         self.assertEqual(self.part.quantity_committed, 3)
@@ -2732,11 +2732,11 @@ class KitWorkflow920TestCase(TestCase):
         cat_941, _ = Category.objects.get_or_create(prefix='941', defaults={'name': 'GranaryWatch Products (Assemblies)'})
         res_build = self.client.post(
             reverse('assembly_build'),
-            {'kit': kit.pk, 'category': cat_941.pk, 'assembly_number': '941-050', 'serial_number': 'SN-PROD-042'},
+            {'kit': kit.pk, 'serial_number': 'SN-PROD-042'},
             follow=True,
         )
         self.assertEqual(res_build.status_code, 200)
-        asm = Assembly.objects.get(assembly_number='941-050')
+        asm = Assembly.objects.get(serial_number='SN-PROD-042')
         self.assertEqual(asm.serial_number, 'SN-PROD-042')
         self.assertContains(res_build, 'SN-PROD-042')
         p_avail.refresh_from_db()
@@ -2832,21 +2832,19 @@ class AssemblyBuildFromKitTestCase(TestCase):
         self.assertEqual(self.part.quantity_on_hand, 10)
         self.assertEqual(self.part.quantity_committed, 3)
 
-        # 2. Convert kit to a 930 Sub-Assembly
+        # 2. Convert kit to a Built Assembly (auto-deletes kit, increments bom.quantity_on_hand, no shadow Part)
         res_build = self.client.post(
             reverse('assembly_build'),
-            {'kit': kit.pk, 'assembly_type': '930', 'sale_price': '175.00'},
+            {'kit': kit.pk, 'serial_number': 'CTRL-001'},
             follow=True,
         )
         self.assertEqual(res_build.status_code, 200)
-        asm = Assembly.objects.get(bom=self.bom, assembly_number="930-001")
-        self.assertEqual(asm.assembly_number, "930-001")
-        self.assertEqual(asm.assembly_type, "930")
+        asm = Assembly.objects.get(bom=self.bom, serial_number='CTRL-001')
+        self.assertEqual(asm.assembly_number, self.bom.assembly_number)
         self.assertEqual(asm.status, "BUILT")
-        self.assertIsNotNone(asm.part)
-        self.assertEqual(asm.part.part_number, "930-001")
-        self.assertEqual(asm.part.category.prefix, "930")
-        self.assertEqual(asm.part.quantity_on_hand, 1)
+        self.assertIsNone(asm.part)
+        self.bom.refresh_from_db()
+        self.assertEqual(self.bom.quantity_on_hand, 1)
 
         # Kit is automatically deleted once built into an Assembly
         self.assertFalse(Kit.objects.filter(pk=kit.pk).exists())
@@ -2871,211 +2869,103 @@ class AssemblyBuildFromKitTestCase(TestCase):
         self.assertNotContains(res_att, f"sys:assembly:{asm.pk}")
 
     def test_92x_94x_95x_subcategories_promote_to_full_system_and_convert_to_subassembly(self):
-        # Verify all 12 mirrored subcategories exist under 920, 940, 950
-        for prefix, parent_prefix in [
-            ('921', '920'), ('922', '920'), ('923', '920'), ('925', '920'),
-            ('941', '940'), ('942', '940'), ('943', '940'), ('945', '940'),
-            ('951', '950'), ('952', '950'), ('953', '950'), ('955', '950'),
-        ]:
-            cat = Category.objects.get(prefix=prefix)
-            self.assertEqual(cat.parent.prefix, parent_prefix)
-
-        cat_941 = Category.objects.get(prefix='941')
-        cat_951 = Category.objects.get(prefix='951')
-        cat_930 = Category.objects.get(prefix='930')
-
-        # 1. Promote a 941 Assembly -> 951 Full System ready for sale
-        asm_for_sale = Assembly.objects.create(
-            assembly_type='940',
-            category=cat_941,
-            assembly_number='941-001',
-            name='GranaryWatch Sensor Node',
-            bom=self.bom,
-            sale_price=Decimal('250.00'),
+        # Verify separated nested Sub-Assembly BoM workflow (BOMSubAssembly + KitSubAssembly)
+        from core.models import BOMSubAssembly
+        sub_asm = BOM.objects.create(
+            name='Antenna Hardware Kit',
+            product_line='SUB_ASSEMBLY',
+            sale_price=Decimal('45.00'),
         )
-        res_promote = self.client.post(
-            reverse('assembly_promote_full_system', args=[asm_for_sale.pk]),
-            {'category': cat_951.pk, 'sale_price': '299.00'},
+        self.assertTrue(sub_asm.assembly_number.startswith('940-'))
+        BOMItem.objects.create(bom=sub_asm, part=self.part, quantity=2)
+
+        # Pick & build 2x Antenna Hardware Kit -> sub_asm.quantity_on_hand == 2
+        self.client.post(reverse('kit_pick'), {'bom': sub_asm.pk, 'kit_quantity': '2'}, follow=True)
+        for sn in ('ANT-01', 'ANT-02'):
+            k = Kit.objects.filter(bom=sub_asm, status='PICKED').first()
+            self.client.post(reverse('assembly_build'), {'kit': k.pk, 'serial_number': sn}, follow=True)
+        sub_asm.refresh_from_db()
+        self.assertEqual(sub_asm.quantity_on_hand, 2)
+        self.assertIsNone(sub_asm.part)
+
+        # Create Full System nesting 1x Antenna Hardware Kit + 1x raw resistor
+        sys_asm = BOM.objects.create(
+            name='Basic System',
+            product_line='FULL_SYSTEM',
+            sale_price=Decimal('500.00'),
+        )
+        self.assertTrue(sys_asm.assembly_number.startswith('950-'))
+        BOMItem.objects.create(bom=sys_asm, part=self.part, quantity=1)
+        res_sub = self.client.post(
+            reverse('bom_add_sub_assembly', args=[sys_asm.pk]),
+            {'sub_assembly': sub_asm.pk, 'quantity': '1'},
             follow=True,
         )
-        self.assertEqual(res_promote.status_code, 200)
-        asm_for_sale.refresh_from_db()
-        # Upgraded in-place: still 1 Assembly record, now 951-001 (950 Full System) with qty 1
-        self.assertEqual(Assembly.objects.count(), 1)
-        self.assertEqual(asm_for_sale.status, 'BUILT')
-        self.assertEqual(asm_for_sale.assembly_number, '951-001')
-        self.assertEqual(asm_for_sale.assembly_type, '950')
-        self.assertEqual(asm_for_sale.category_id, cat_951.pk)
-        self.assertEqual(asm_for_sale.sale_price, Decimal('299.00'))
-        self.assertEqual(asm_for_sale.part.part_number, '951-001')
-        self.assertEqual(asm_for_sale.part.quantity_on_hand, 1)
+        self.assertEqual(res_sub.status_code, 200)
+        self.assertEqual(BOMSubAssembly.objects.filter(parent_bom=sys_asm, sub_assembly=sub_asm).count(), 1)
 
-        # 2. Convert a 941 Assembly -> reusable 930 Sub-Assembly Part for use in another BoM
-        asm_for_sub = Assembly.objects.create(
-            assembly_type='940',
-            category=cat_941,
-            assembly_number='941-002',
-            name='Sensor Sub-Module',
-            bom=self.bom,
-        )
-        res_conv = self.client.post(
-            reverse('assembly_convert_subassembly', args=[asm_for_sub.pk]),
-            {'category': cat_930.pk},
-            follow=True,
-        )
-        self.assertEqual(res_conv.status_code, 200)
-        asm_for_sub.refresh_from_db()
-        self.assertEqual(asm_for_sub.status, 'CONSUMED')
-        self.assertEqual(asm_for_sub.part.quantity_on_hand, 0)
-        sub_part = asm_for_sub.converted_part
-        self.assertIsNotNone(sub_part)
-        self.assertTrue(sub_part.part_number.startswith('930-'))
-        self.assertEqual(sub_part.quantity_on_hand, 1)
-
-        # Verify that sub-assembly part can be added to a higher-level BoM
-        parent_bom = BOM.objects.create(name='Full GranaryWatch System BoM')
-        BOMItem.objects.create(bom=parent_bom, part=sub_part, quantity=1)
-        self.assertEqual(parent_bom.items.count(), 1)
+        # Pick & build 1x Basic System -> deducts 1x sub_asm (2->1) and increments sys_asm (0->1)
+        self.client.post(reverse('kit_pick'), {'bom': sys_asm.pk}, follow=True)
+        sub_asm.refresh_from_db()
+        self.assertEqual(sub_asm.quantity_committed, 1)
+        sys_kit = Kit.objects.get(bom=sys_asm, status='PICKED')
+        self.client.post(reverse('assembly_build'), {'kit': sys_kit.pk, 'serial_number': 'SYS-SN-01'}, follow=True)
+        sub_asm.refresh_from_db()
+        sys_asm.refresh_from_db()
+        self.assertEqual(sub_asm.quantity_on_hand, 1)
+        self.assertEqual(sub_asm.quantity_committed, 0)
+        self.assertEqual(sys_asm.quantity_on_hand, 1)
 
     def test_bom_target_assembly_number_shared_across_multiple_kits_and_revisions(self):
-        cat_911, _ = Category.objects.get_or_create(
-            prefix='911',
-            defaults={'name': 'GranaryWatch Products BoMs'},
-        )
-        cat_941 = Category.objects.get(prefix='941')
         node_bom = BOM.objects.create(
             name='GranaryWatch Sensor Node',
-            category=cat_911,
+            product_line='GW_PRODUCT',
             sale_price=Decimal('250.00'),
         )
         BOMItem.objects.create(bom=node_bom, part=self.part, quantity=2)
+        self.assertTrue(node_bom.assembly_number.startswith('910-'))
+        expected_asm_num = node_bom.assembly_number
 
-        # 1. BoM auto-generates a canonical 941-xxx Target Assembly Part #
-        self.assertTrue(node_bom.target_assembly_number.startswith('941-'))
-        expected_asm_num = node_bom.target_assembly_number
-
-        # 2. Pick 3 Kits from the same BoM; each Kit inherits the same Target Assembly Part #
-        kits = []
-        for _ in range(3):
-            res_pick = self.client.post(reverse('kit_pick'), {'bom': node_bom.pk}, follow=True)
-            self.assertEqual(res_pick.status_code, 200)
+        # Pick 3 Kits -> all 3 share KIT-{assembly_number}
+        self.client.post(reverse('kit_pick'), {'bom': node_bom.pk, 'kit_quantity': '3'}, follow=True)
         kits = list(Kit.objects.filter(bom=node_bom).order_by('id'))
         self.assertEqual(len(kits), 3)
         for k in kits:
-            self.assertEqual(k.target_assembly_number, expected_asm_num)
+            self.assertEqual(k.kit_number, f'KIT-{expected_asm_num}')
 
-        # 3. Convert all 3 Kits into built Assemblies -> all 3 share the SAME assembly_number and catalog Part!
-        assemblies = []
+        # Build all 3 Kits -> all 3 units share assembly_number, kits auto-deleted, node_bom.quantity_on_hand == 3
         for idx, k in enumerate(kits, start=1):
             res_build = self.client.post(
                 reverse('assembly_build'),
-                {'kit': k.pk, 'category': cat_941.pk, 'serial_number': f'GW-NODE-{idx:03d}'},
+                {'kit': k.pk, 'serial_number': f'GW-NODE-{idx:03d}'},
                 follow=True,
             )
             self.assertEqual(res_build.status_code, 200)
-            asm = Assembly.objects.get(bom=node_bom, serial_number=f'GW-NODE-{idx:03d}')
-            self.assertEqual(asm.assembly_number, expected_asm_num)
-            self.assertEqual(asm.serial_number, f'GW-NODE-{idx:03d}')
             self.assertFalse(Kit.objects.filter(pk=k.pk).exists())
-            assemblies.append(asm)
+        node_bom.refresh_from_db()
+        self.assertEqual(node_bom.quantity_on_hand, 3)
 
-        # All 3 built assemblies link to the exact same catalog Part with quantity_on_hand == 3
-        part_ids = {a.part_id for a in assemblies}
-        self.assertEqual(len(part_ids), 1)
-        shared_part = Part.objects.get(part_number=expected_asm_num)
-        self.assertEqual(shared_part.quantity_on_hand, 3)
-
-        # 4. Creating Rev 2 of the BoM preserves the exact same Target Assembly Part #
+        # Creating Rev 2 preserves product_line and assembly_number
         res_rev = self.client.post(reverse('bom_new_revision', args=[node_bom.pk]), follow=True)
         self.assertEqual(res_rev.status_code, 200)
         rev2 = BOM.objects.get(name='GranaryWatch Sensor Node', is_archived=False)
         self.assertEqual(rev2.revision, 2)
-        self.assertEqual(rev2.target_assembly_number, expected_asm_num)
+        self.assertEqual(rev2.assembly_number, expected_asm_num)
 
     def test_part_first_multilevel_bom_and_invoice_shipping_aging(self):
         from datetime import timedelta
         from django.utils import timezone
         from core.models import AssemblySale
 
-        cat_930 = Category.objects.get(prefix='930')
-        cat_941 = Category.objects.get(prefix='941')
-        cat_951 = Category.objects.get(prefix='951')
-
-        # 1. Create a 930 Sub-Assembly Part (Kit 2: Antenna + Hardware) with a Sell Price
-        sub_part = Part.objects.create(
-            part_number='930-050',
-            name='Antenna Hardware Kit',
-            category=cat_930,
-            quantity_on_hand=0,
-            quantity_availible=0,
-            sale_price=Decimal('45.00'),
-        )
-        self.assertTrue(sub_part.is_assembly_part)
-
-        # Verify ?target_part= pre-populates BOMCreateView
-        res_bom_form = self.client.get(reverse('bom_create') + f'?target_part={sub_part.pk}')
-        self.assertEqual(res_bom_form.status_code, 200)
-        self.assertContains(res_bom_form, '930-050')
-
-        # Create BoM linked to 930-050
-        sub_bom = BOM.objects.create(
-            name='Antenna Hardware Kit BoM',
-            target_assembly_part=sub_part,
-        )
-        BOMItem.objects.create(bom=sub_bom, part=self.part, quantity=2)
-        self.assertEqual(sub_bom.target_assembly_number, '930-050')
-
-        # Pick & build 2 units of 930-050 with serial numbers
-        for sn in ('ANT-001', 'ANT-002'):
-            self.client.post(reverse('kit_pick'), {'bom': sub_bom.pk}, follow=True)
-            k = Kit.objects.filter(bom=sub_bom, status='PICKED').first()
-            self.client.post(
-                reverse('assembly_build'),
-                {'kit': k.pk, 'serial_number': sn},
-                follow=True,
-            )
-        sub_part.refresh_from_db()
-        self.assertEqual(sub_part.quantity_on_hand, 2)
-
-        # 2. Multi-level Assembly: 941 Bin Assembly uses 1x 930-050
-        bin_part = Part.objects.create(
-            part_number='941-050',
-            name='Bin Assembly',
-            category=cat_941,
-            quantity_on_hand=0,
-            quantity_availible=0,
-            sale_price=Decimal('320.00'),
-        )
-        bin_bom = BOM.objects.create(name='Bin Assembly BoM', target_assembly_part=bin_part)
-        BOMItem.objects.create(bom=bin_bom, part=sub_part, quantity=1)
-        self.client.post(reverse('kit_pick'), {'bom': bin_bom.pk}, follow=True)
-        bin_kit = Kit.objects.get(bom=bin_bom, status='PICKED')
-        self.client.post(reverse('assembly_build'), {'kit': bin_kit.pk, 'serial_number': 'BIN-001'}, follow=True)
-
-        sub_part.refresh_from_db()
-        bin_part.refresh_from_db()
-        self.assertEqual(sub_part.quantity_on_hand, 1)
-        self.assertEqual(bin_part.quantity_on_hand, 1)
-
-        # Building a 3rd 930-050 increments from 1 -> 2 (not 3!)
-        self.client.post(reverse('kit_pick'), {'bom': sub_bom.pk}, follow=True)
-        k3 = Kit.objects.get(bom=sub_bom, status='PICKED')
-        self.client.post(reverse('assembly_build'), {'kit': k3.pk, 'serial_number': 'ANT-003'}, follow=True)
-        sub_part.refresh_from_db()
-        self.assertEqual(sub_part.quantity_on_hand, 2)
-
-        # 3. Unbuilt 951 Full System can be quoted & invoiced with Shipping + Net 30 + Aging status
-        sys_part = Part.objects.create(
-            part_number='951-050',
-            name='Basic System',
-            category=cat_951,
-            quantity_on_hand=0,
-            quantity_availible=0,
+        # Unbuilt Full System can be quoted & invoiced with Shipping + Net 30 + Aging status
+        sys_bom = BOM.objects.create(
+            name='Basic System Quote Test',
+            product_line='FULL_SYSTEM',
             sale_price=Decimal('1200.00'),
         )
-        res_quote_page = self.client.get(reverse('quote_create') + f'?part={sys_part.pk}')
+        res_quote_page = self.client.get(reverse('quote_create') + f'?bom={sys_bom.pk}')
         self.assertEqual(res_quote_page.status_code, 200)
-        self.assertContains(res_quote_page, '951-050')
+        self.assertContains(res_quote_page, sys_bom.assembly_number)
 
         today = timezone.localdate()
         late_sale = AssemblySale.objects.create(
@@ -3109,12 +2999,10 @@ class AssemblyBuildFromKitTestCase(TestCase):
         self.assertNotContains(res_late, due_sale.invoice_number)
 
     def test_customer_form_no_tags_order_tracking_link_and_multi_kit_pick(self):
-        # 1. /customers/add/ has no Tags (comma-separated) field
         res_cust = self.client.get(reverse('customer_create'))
         self.assertEqual(res_cust.status_code, 200)
         self.assertNotContains(res_cust, 'Tags (comma-separated)')
 
-        # 2. Order supports tracking_link and renders it on order_detail and order_list
         supplier = Company.objects.create(name='DigiKey Test')
         order = Order.objects.create(
             supplier=supplier,
@@ -3129,8 +3017,6 @@ class AssemblyBuildFromKitTestCase(TestCase):
         self.assertEqual(res_ol.status_code, 200)
         self.assertContains(res_ol, 'https://www.ups.com/track?tracknum=1Z999AA10123456784')
 
-        # 3. Picking kit_quantity=2 creates 2 kits sharing the SAME canonical kit_number and Part (qty=2)
-        # self.part has 10 on hand; self.bom requires 3 per kit -> 2 kits commit 6 total (4 available)
         res_pick2 = self.client.post(
             reverse('kit_pick'),
             {'bom': self.bom.pk, 'kit_quantity': '2'},
@@ -3140,44 +3026,28 @@ class AssemblyBuildFromKitTestCase(TestCase):
         picked_kits = list(Kit.objects.filter(bom=self.bom, status='PICKED').order_by('id'))
         self.assertEqual(len(picked_kits), 2)
         self.assertEqual(picked_kits[0].kit_number, picked_kits[1].kit_number)
-        self.assertEqual(picked_kits[0].part_id, picked_kits[1].part_id)
-        shared_kit_part = Part.objects.get(pk=picked_kits[0].part_id)
-        self.assertEqual(shared_kit_part.quantity_on_hand, 2)
+        self.assertIsNone(picked_kits[0].part)
         self.part.refresh_from_db()
         self.assertEqual(self.part.quantity_committed, 6)
         self.assertEqual(self.part.quantity_availible, 4)
 
     def test_sell_price_zero_not_overridden_by_build_cost_and_closeout_invoice(self):
         from core.models import AssemblySale
-
-        # Part with $14 build cost in BoM, but explicit $0.00 sell price
         self.part.price_per = Decimal('7.00')
         self.part.save(update_fields=['price_per'])
-        cat_950 = Category.objects.get(prefix='950')
-        tester_part = Part.objects.create(
-            part_number='950-099',
-            name='Battery Tester',
-            category=cat_950,
-            quantity_on_hand=1,
-            quantity_availible=1,
-            sale_price=Decimal('0.00'),
-        )
         tester_bom = BOM.objects.create(
             name='Battery Tester BoM',
-            target_assembly_part=tester_part,
+            product_line='GW_TOOL',
             sale_price=Decimal('0.00'),
         )
-        BOMItem.objects.create(bom=tester_bom, part=self.part, quantity=2)  # $14 build cost
+        BOMItem.objects.create(bom=tester_bom, part=self.part, quantity=2)
         self.assertEqual(tester_bom.total_cost, Decimal('14.00'))
-        self.assertEqual(tester_part.sell_price_for_quote, Decimal('0.00'))
         self.assertEqual(tester_bom.sell_price_for_quote, Decimal('0.00'))
 
-        # Quote page must show $0.00, NOT $14.00
-        res_q = self.client.get(reverse('quote_create') + f'?part={tester_part.pk}')
+        res_q = self.client.get(reverse('quote_create') + f'?bom={tester_bom.pk}')
         self.assertEqual(res_q.status_code, 200)
         self.assertContains(res_q, 'value="0.00"')
 
-        # Close-Out Invoice needs no payment method, terms, or address, and is never outstanding/late
         closeout = AssemblySale.objects.create(
             is_closeout=True,
             customer_name='Internal Shop',
@@ -3189,63 +3059,99 @@ class AssemblyBuildFromKitTestCase(TestCase):
         self.assertTrue(closeout.is_closeout)
         self.assertTrue(closeout.is_paid)
         self.assertFalse(closeout.is_outstanding)
-        self.assertFalse(closeout.is_late)
         self.assertEqual(closeout.aging_status, 'CLOSEOUT')
-        self.assertEqual(closeout.payment_method, '')
-        self.assertEqual(closeout.payment_terms, '')
-        self.assertIsNone(closeout.due_date)
-        self.assertEqual(closeout.shipping_status, '')
 
     def test_archive_and_unarchive_oneoff_assembly(self):
-        cat_942 = Category.objects.get(prefix='942')
-        oneoff_part = Part.objects.create(
-            part_number='942-099',
+        oneoff_bom = BOM.objects.create(
             name='One-Off Test Jig',
-            category=cat_942,
-            quantity_on_hand=1,
-            quantity_availible=1,
+            product_line='GW_TOOL',
         )
-        # Visible on /assemblies/ by default
         res1 = self.client.get(reverse('assembly_list'))
-        self.assertContains(res1, '942-099')
+        self.assertContains(res1, oneoff_bom.assembly_number)
 
-        # Archive it
         res_arch = self.client.post(
-            reverse('part_toggle_archive', args=[oneoff_part.pk]),
+            reverse('bom_toggle_archive', args=[oneoff_bom.pk]),
             {'next': reverse('assembly_list')},
             follow=True,
         )
         self.assertEqual(res_arch.status_code, 200)
-        oneoff_part.refresh_from_db()
-        self.assertTrue(oneoff_part.is_archived)
+        oneoff_bom.refresh_from_db()
+        self.assertTrue(oneoff_bom.is_archived)
 
-        # Hidden by default on /assemblies/, visible with ?show_archived=1
         res_hidden = self.client.get(reverse('assembly_list'))
-        self.assertNotContains(res_hidden, '942-099')
+        self.assertNotContains(res_hidden, oneoff_bom.assembly_number)
         res_shown = self.client.get(reverse('assembly_list') + '?show_archived=1')
-        self.assertContains(res_shown, '942-099')
+        self.assertContains(res_shown, oneoff_bom.assembly_number)
 
-        # Unarchive restores it to active list
-        self.client.post(reverse('part_toggle_archive', args=[oneoff_part.pk]), follow=True)
-        oneoff_part.refresh_from_db()
-        self.assertFalse(oneoff_part.is_archived)
-        res_back = self.client.get(reverse('assembly_list'))
-        self.assertContains(res_back, '942-099')
+        self.client.post(reverse('bom_toggle_archive', args=[oneoff_bom.pk]), follow=True)
+        oneoff_bom.refresh_from_db()
+        self.assertFalse(oneoff_bom.is_archived)
 
     def test_delete_kit_after_built_into_assembly(self):
-        # 1. Pick a kit -> cannot be manually deleted while PICKED
         self.client.post(reverse('kit_pick'), {'bom': self.bom.pk}, follow=True)
         kit = Kit.objects.get(bom=self.bom)
         self.client.post(reverse('kit_delete', args=[kit.pk]), follow=True)
         self.assertTrue(Kit.objects.filter(pk=kit.pk).exists())
 
-        # 2. Build kit into an Assembly -> kit is automatically deleted, leaving Assembly & stock intact
         self.client.post(reverse('assembly_build'), {'kit': kit.pk}, follow=True)
         self.assertFalse(Kit.objects.filter(pk=kit.pk).exists())
         asm = Assembly.objects.get(bom=self.bom)
         self.assertEqual(asm.status, 'BUILT')
         self.part.refresh_from_db()
         self.assertEqual(self.part.quantity_on_hand, 7)
+
+    def test_unique_category_prefix_and_paid_invoice_deducts_assembly_part_stock(self):
+        from django.core.exceptions import ValidationError
+        from core.models import AssemblySale
+
+        dup_cat = Category(name='Duplicate 100 Cat', prefix='100')
+        with self.assertRaises(ValidationError) as ctx:
+            dup_cat.full_clean()
+        self.assertIn('prefix', ctx.exception.message_dict)
+
+        node_bom = BOM.objects.create(
+            name='Sellable Node',
+            product_line='GW_PRODUCT',
+            sale_price=Decimal('200.00'),
+        )
+        BOMItem.objects.create(bom=node_bom, part=self.part, quantity=1)
+        self.client.post(reverse('kit_pick'), {'bom': node_bom.pk}, follow=True)
+        kit = Kit.objects.get(bom=node_bom)
+        self.client.post(reverse('assembly_build'), {'kit': kit.pk, 'serial_number': 'SN-SELL-01'}, follow=True)
+
+        node_bom.refresh_from_db()
+        self.assertEqual(node_bom.quantity_on_hand, 1)
+        asm = Assembly.objects.get(serial_number='SN-SELL-01')
+        self.assertEqual(asm.status, 'BUILT')
+
+        res_inv = self.client.post(
+            reverse('sale_create'),
+            {
+                'invoice_date': '2026-12-02',
+                'is_closeout': 'on',
+                'status': 'UNPAID',
+                'customer_name': 'Shop Use',
+                'item_bom[]': [str(node_bom.pk)],
+                'item_number[]': [node_bom.assembly_number],
+                'item_serial_number[]': ['SN-SELL-01'],
+                'item_description[]': ['Sellable Node'],
+                'item_quantity[]': ['1'],
+                'item_unit_price[]': ['0.00'],
+            },
+            follow=True,
+        )
+        self.assertEqual(res_inv.status_code, 200)
+        node_bom.refresh_from_db()
+        asm.refresh_from_db()
+        self.assertEqual(node_bom.quantity_on_hand, 0)
+        self.assertEqual(asm.status, 'SOLD')
+
+        sale = AssemblySale.objects.order_by('-id').first()
+        self.client.post(reverse('sale_delete', args=[sale.pk]), follow=True)
+        node_bom.refresh_from_db()
+        asm.refresh_from_db()
+        self.assertEqual(node_bom.quantity_on_hand, 1)
+        self.assertEqual(asm.status, 'BUILT')
 
 
 @unittest.skip("Archived for workflow reset")

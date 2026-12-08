@@ -249,7 +249,68 @@
                             </div>
                         </td>
                     </tr>
-                    {% empty %}
+                    {% endfor %}
+                    {% for asm in built_assemblies_for_parts %}
+                    <tr>
+                        <td class="ps-4 py-3">
+                            <a href="{% url 'bom_detail' asm.pk %}" class="fw-bold text-decoration-none text-custom font-monospace">
+                                {{ asm.assembly_number }}
+                            </a>
+                            <span class="badge bg-primary-subtle text-primary border border-primary-subtle ms-1" style="font-size: 0.68rem;">
+                                <i class="bi bi-boxes me-1"></i>Assembly
+                            </span>
+                        </td>
+                        <td class="py-3">
+                            <div class="text-body fw-bold">{{ asm.name }}</div>
+                        </td>
+                        <td class="py-3 text-muted small">
+                            {{ asm.description|default:"—"|truncatechars:60 }}
+                        </td>
+                        <td class="py-3 text-muted small">&mdash;</td>
+                        <td class="py-3">
+                            <span class="badge bg-light text-dark border small">{{ asm.get_product_line_display }}</span>
+                        </td>
+                        <td class="py-3 text-muted small">Assemblies</td>
+                        <td class="text-center py-3">
+                            <span class="badge {% if asm.quantity_on_hand > 0 %}bg-success-subtle text-success{% else %}bg-secondary-subtle text-secondary{% endif %} rounded-pill px-2.5">
+                                {{ asm.quantity_on_hand }}
+                            </span>
+                        </td>
+                        <td class="text-end py-3 text-muted small">
+                            {% if asm.effective_unit_price is not None %}
+                                ${{ asm.effective_unit_price|floatformat:2 }}
+                                {% if asm.is_using_build_cost %}
+                                    <div class="text-muted" style="font-size: 0.68rem;">Build Cost</div>
+                                {% endif %}
+                            {% else %}
+                                &mdash;
+                            {% endif %}
+                        </td>
+                        <td class="text-end py-3 fw-semibold text-body">
+                            {% if asm.total_value is not None %}
+                                ${{ asm.total_value|floatformat:2 }}
+                            {% else %}
+                                &mdash;
+                            {% endif %}
+                        </td>
+                        <td class="text-center py-3">
+                            <span class="badge bg-success-subtle text-success rounded-pill px-2" title="Built Assembly">
+                                <i class="bi bi-check-circle-fill"></i>
+                            </span>
+                        </td>
+                        <td class="text-end pe-4 py-3">
+                            <div class="btn-group btn-group-sm" role="group">
+                                <a href="{% url 'bom_detail' asm.pk %}" class="btn btn-outline-secondary btn-sm" title="View Assembly">
+                                    <i class="bi bi-eye"></i>
+                                </a>
+                                <a href="{% url 'bom_update' asm.pk %}" class="btn btn-outline-secondary btn-sm" title="Edit Assembly">
+                                    <i class="bi bi-pencil"></i>
+                                </a>
+                            </div>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                    {% if not parts and not built_assemblies_for_parts %}
                     <tr>
                         <td colspan="11" class="text-center py-5">
                             <div class="text-muted my-3">
@@ -262,7 +323,7 @@
                             </div>
                         </td>
                     </tr>
-                    {% endfor %}
+                    {% endif %}
                 </tbody>
             </table>
         </div>

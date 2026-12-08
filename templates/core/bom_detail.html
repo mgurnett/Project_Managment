@@ -40,8 +40,8 @@
         </div>
 
         <div class="d-flex align-items-center gap-2 flex-wrap">
-            <a href="{% url 'bom_list' %}" class="btn btn-outline-secondary btn-sm">
-                <i class="bi bi-arrow-left me-1"></i> Back to BoMs
+            <a href="{% url 'assembly_list' %}" class="btn btn-outline-secondary btn-sm">
+                <i class="bi bi-arrow-left me-1"></i> Back to Assemblies
             </a>
             <a href="{% url 'bom_pick_list' bom.pk %}" class="btn btn-outline-primary btn-sm fw-semibold">
                 <i class="bi bi-printer me-1"></i> Pick List
@@ -54,7 +54,7 @@
                     <i class="bi bi-plus-circle me-1"></i> Add Component
                 </button>
                 <button type="button" class="btn btn-sm btn-outline-custom fw-semibold" data-bs-toggle="modal" data-bs-target="#addBomModal">
-                    <i class="bi bi-diagram-3 me-1"></i> Add / Explode BoM
+                    <i class="bi bi-diagram-3 me-1"></i> Explode BoM
                 </button>
                 <form method="post" action="{% url 'bom_new_revision' bom.pk %}" class="d-inline" onsubmit="return confirm('Create Rev {{ bom.revision|add:1 }} and archive Rev {{ bom.revision }}?');">
                     {% csrf_token %}
@@ -63,9 +63,9 @@
                     </button>
                 </form>
                 <a href="{% url 'bom_update' bom.pk %}" class="btn btn-outline-custom btn-sm">
-                    <i class="bi bi-pencil me-1"></i> Edit BoM
+                    <i class="bi bi-pencil me-1"></i> Edit Assembly
                 </a>
-                <form method="post" action="{% url 'bom_toggle_archive' bom.pk %}" class="d-inline" onsubmit="return confirm('Archive {{ bom.name }}? It will be hidden from the main BoMs list unless Show Archived is checked.');">
+                <form method="post" action="{% url 'bom_toggle_archive' bom.pk %}" class="d-inline" onsubmit="return confirm('Archive {{ bom.name }}?');">
                     {% csrf_token %}
                     <button type="submit" class="btn btn-outline-secondary btn-sm">
                         <i class="bi bi-archive me-1"></i> Archive
@@ -78,11 +78,6 @@
                         <i class="bi bi-arrow-counterclockwise me-1"></i> Unarchive
                     </button>
                 </form>
-            {% endif %}
-            {% if bom.part %}
-                <a href="{% url 'part_detail' bom.part.pk %}" class="btn btn-outline-secondary btn-sm" title="View in Parts Catalog ({{ bom.part.part_number }})">
-                    <i class="bi bi-cpu me-1"></i> Parts Catalog
-                </a>
             {% endif %}
             <a href="{% url 'bom_delete' bom.pk %}" class="btn btn-outline-danger btn-sm">
                 <i class="bi bi-trash me-1"></i> Delete
@@ -101,13 +96,13 @@
 
     <!-- Summary KPI Cards -->
     <div class="row g-3 mb-4">
-        <div class="col-12 col-sm-6 col-lg-3">
+        <div class="col-12 col-lg-4">
             <div class="card border-0 shadow-sm rounded-3 bg-body p-3 h-100">
                 <div class="d-flex align-items-center justify-content-between">
                     <div>
-                        <span class="text-muted small text-uppercase fw-semibold" style="letter-spacing: 0.05em; font-size: 0.7rem;">BoM Number &amp; Rev</span>
+                        <span class="text-muted small text-uppercase fw-semibold" style="letter-spacing: 0.05em; font-size: 0.7rem;">Assembly # &amp; Rev</span>
                         <h3 class="fw-bold mb-0 mt-1 text-primary font-monospace">{{ bom.assembly_number }}</h3>
-                        <div class="small text-muted mt-1">Rev {{ bom.revision }}{% if bom.target_assembly_number %} &bull; Builds <strong class="font-monospace text-success">{{ bom.target_assembly_number }}</strong>{% endif %}{% if bom.is_archived %} &bull; Archived{% endif %}</div>
+                        <div class="small text-muted mt-1">Rev {{ bom.revision }} &bull; {{ bom.get_product_line_display }}{% if bom.is_archived %} &bull; Archived{% endif %}</div>
                     </div>
                     <div class="rounded-circle p-3 bg-primary-subtle text-primary">
                         <i class="bi bi-diagram-3 fs-4"></i>
@@ -115,13 +110,19 @@
                 </div>
             </div>
         </div>
-        <div class="col-12 col-sm-6 col-lg-3">
+        <div class="col-12 col-lg-4">
             <div class="card border-0 shadow-sm rounded-3 bg-body p-3 h-100">
                 <div class="d-flex align-items-center justify-content-between">
                     <div>
-                        <span class="text-muted small text-uppercase fw-semibold" style="letter-spacing: 0.05em; font-size: 0.7rem;">Est. Component Cost</span>
-                        <h3 class="fw-bold mb-0 mt-1 text-custom">${{ bom.total_cost|floatformat:2 }}</h3>
-                        <div class="small text-muted mt-1">Per kit recipe</div>
+                        <span class="text-muted small text-uppercase fw-semibold" style="letter-spacing: 0.05em; font-size: 0.7rem;">Cost, Sell Price &amp; Profit</span>
+                        <h3 class="fw-bold mb-0 mt-1 {% if est_profit > 0 %}text-success{% elif est_profit < 0 %}text-danger{% else %}text-custom{% endif %}">
+                            {% if est_profit > 0 %}+{% endif %}${{ est_profit|floatformat:2 }}
+                            <span class="fs-6 text-muted fw-normal">profit{% if est_margin_pct is not None %} ({{ est_margin_pct|floatformat:1 }}%){% endif %}</span>
+                        </h3>
+                        <div class="small text-muted mt-1">
+                            Cost: <strong>${{ est_cost|floatformat:2 }}</strong> &bull;
+                            Sell: <strong class="text-success">${{ sell_price|floatformat:2 }}</strong>{% if bom.sale_price is None %} <span class="text-muted">(Build Cost)</span>{% endif %}
+                        </div>
                     </div>
                     <div class="rounded-circle p-3 bg-success-subtle text-success">
                         <i class="bi bi-currency-dollar fs-4"></i>
@@ -129,30 +130,23 @@
                 </div>
             </div>
         </div>
-        <div class="col-12 col-sm-6 col-lg-3">
+        <div class="col-12 col-lg-4">
             <div class="card border-0 shadow-sm rounded-3 bg-body p-3 h-100">
                 <div class="d-flex align-items-center justify-content-between">
                     <div>
-                        <span class="text-muted small text-uppercase fw-semibold" style="letter-spacing: 0.05em; font-size: 0.7rem;">Ready to Kit (Uncommitted)</span>
-                        <h3 class="fw-bold mb-0 mt-1 text-info">{{ max_kits_available|default:0 }} <span class="fs-6 text-muted fw-normal">kits</span></h3>
-                        <div class="small text-muted mt-1">Currently Kitted: <strong>{{ kitted_sets|default:0 }}</strong></div>
+                        <span class="text-muted small text-uppercase fw-semibold" style="letter-spacing: 0.05em; font-size: 0.7rem;">Build &amp; Kit Capacity</span>
+                        <h3 class="fw-bold mb-0 mt-1 text-info">
+                            {{ max_kits_available|default:0 }} <span class="fs-6 text-muted fw-normal">kits ready</span>
+                            <span class="text-muted fw-normal fs-6 mx-1">/</span>
+                            <span class="text-warning">{{ max_builds_possible|default:0 }}</span> <span class="fs-6 text-muted fw-normal">max builds</span>
+                        </h3>
+                        <div class="small text-muted mt-1">
+                            Currently Kitted: <strong>{{ kitted_sets|default:0 }}</strong> &bull;
+                            {{ total_component_rows }} line item{{ total_component_rows|pluralize }} ({{ bom.total_parts_quantity }} pcs)
+                        </div>
                     </div>
                     <div class="rounded-circle p-3 bg-info-subtle text-info">
                         <i class="bi bi-box-seam fs-4"></i>
-                    </div>
-                </div>
-            </div>
-        </div>
-        <div class="col-12 col-sm-6 col-lg-3">
-            <div class="card border-0 shadow-sm rounded-3 bg-body p-3 h-100">
-                <div class="d-flex align-items-center justify-content-between">
-                    <div>
-                        <span class="text-muted small text-uppercase fw-semibold" style="letter-spacing: 0.05em; font-size: 0.7rem;">Max Builds Possible (On-Hand)</span>
-                        <h3 class="fw-bold mb-0 mt-1 text-warning">{{ max_builds_possible|default:0 }} <span class="fs-6 text-muted fw-normal">units</span></h3>
-                        <div class="small text-muted mt-1">{{ bom.items.count }} unique components ({{ bom.total_parts_quantity }} pcs)</div>
-                    </div>
-                    <div class="rounded-circle p-3 bg-warning-subtle text-warning">
-                        <i class="bi bi-tools fs-4"></i>
                     </div>
                 </div>
             </div>
@@ -165,7 +159,7 @@
             <h3 class="h6 fw-bold text-uppercase text-muted mb-0" style="letter-spacing: 0.05em; font-size: 0.75rem;">
                 <i class="bi bi-list-check me-2 text-custom"></i>Assembly Component Line Items
             </h3>
-            <span class="badge bg-light text-muted border">{{ items|length }} entries</span>
+            <span class="badge bg-light text-muted border">{{ total_component_rows }} entries</span>
         </div>
         <div class="card-body p-0">
             <div class="table-responsive">
@@ -273,13 +267,64 @@
                                 </a>
                             </td>
                         </tr>
-                        {% empty %}
+                        {% endfor %}
+                        {% for sa in sub_assemblies %}
+                        <tr>
+                            <td class="ps-4 py-3">
+                                <span class="text-muted small">&mdash;</span>
+                            </td>
+                            <td class="py-3">
+                                <a href="{% url 'bom_detail' sa.sub_assembly.pk %}" class="fw-bold text-decoration-none text-primary font-monospace">
+                                    {{ sa.sub_assembly.assembly_number }}
+                                </a>
+                            </td>
+                            <td class="py-3 text-body small">
+                                <div class="fw-semibold">
+                                    {{ sa.sub_assembly.name }}
+                                    <span class="badge bg-primary-subtle text-primary border border-primary-subtle ms-1 font-monospace" style="font-size: 0.7rem;">
+                                        <i class="bi bi-boxes me-1"></i>Assembly
+                                    </span>
+                                </div>
+                                {% if sa.notes %}
+                                    <div class="text-muted fst-italic" style="font-size: 0.75rem;">Note: {{ sa.notes }}</div>
+                                {% endif %}
+                            </td>
+                            <td class="py-3 small text-muted">
+                                <span class="badge bg-light text-dark border font-monospace">Assemblies</span>
+                            </td>
+                            <td class="text-center py-3 font-monospace fw-bold">
+                                {{ sa.quantity }}
+                            </td>
+                            <td class="text-center py-3">
+                                {% if sa.sub_assembly.quantity_on_hand >= sa.quantity %}
+                                    <span class="badge bg-success-subtle text-success border border-success-subtle">{{ sa.sub_assembly.quantity_on_hand }}</span>
+                                {% else %}
+                                    <span class="badge bg-danger-subtle text-danger border border-danger-subtle" title="Shortage for 1 build">{{ sa.sub_assembly.quantity_on_hand }}</span>
+                                {% endif %}
+                            </td>
+                            <td class="text-center py-3">
+                                <span class="badge bg-info-subtle text-info border border-info-subtle">{{ sa.sub_assembly.quantity_committed|default:0 }}</span>
+                            </td>
+                            <td class="text-end py-3 fw-bold text-custom">
+                                ${{ sa.subtotal|floatformat:2 }}
+                            </td>
+                            <td class="text-end pe-4 py-3">
+                                <form method="post" action="{% url 'bom_remove_sub_assembly' bom.pk sa.pk %}" class="d-inline" onsubmit="return confirm('Remove {{ sa.sub_assembly.assembly_number }} from this BoM?');">
+                                    {% csrf_token %}
+                                    <button type="submit" class="btn btn-outline-danger btn-sm p-1" title="Remove Component">
+                                        <i class="bi bi-x-lg"></i>
+                                    </button>
+                                </form>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                        {% if not items and not sub_assemblies %}
                         <tr>
                             <td colspan="9" class="text-center py-5 text-muted">
                                 No components added to this BoM yet. Click <strong>Add Component</strong> to get started.
                             </td>
                         </tr>
-                        {% endfor %}
+                        {% endif %}
                     </tbody>
                     <tfoot class="table-light border-top">
                         <tr>
@@ -292,6 +337,44 @@
                     </tfoot>
                 </table>
             </div>
+        </div>
+    </div>
+
+    <!-- Built Units & Serial Numbers -->
+    <div class="card border-0 shadow-sm rounded-3 bg-body mb-4 overflow-hidden">
+        <div class="card-header bg-transparent border-bottom pt-3 px-4 pb-2 d-flex justify-content-between align-items-center">
+            <h3 class="h6 fw-bold text-uppercase text-muted mb-0" style="letter-spacing: 0.05em; font-size: 0.75rem;">
+                <i class="bi bi-upc-scan me-2 text-custom"></i>Built Stock &amp; Serial Numbers (On Hand: {{ bom.quantity_on_hand }} &bull; Sell Price: ${{ bom.sell_price_for_quote|floatformat:2 }})
+            </h3>
+            <span class="badge bg-light text-muted border">{{ built_units|length }} unit{{ built_units|length|pluralize }}</span>
+        </div>
+        <div class="card-body p-0">
+            {% if built_units %}
+            <div class="table-responsive">
+                <table class="table table-sm table-hover align-middle mb-0">
+                    <thead class="table-light small text-uppercase text-muted">
+                        <tr>
+                            <th class="ps-4 py-2">Serial #</th>
+                            <th class="py-2">Status</th>
+                            <th class="py-2">Built On</th>
+                            <th class="text-end pe-4 py-2">Details</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for u in built_units %}
+                        <tr>
+                            <td class="ps-4 py-2 font-monospace fw-semibold">{{ u.serial_number|default:"(No Serial #)" }}</td>
+                            <td class="py-2"><span class="badge {% if u.status == 'BUILT' %}bg-success-subtle text-success{% else %}bg-secondary-subtle text-secondary{% endif %}">{{ u.get_status_display }}</span></td>
+                            <td class="py-2 small text-muted">{{ u.created_at|date:"M d, Y" }}</td>
+                            <td class="text-end pe-4 py-2"><a href="{% url 'assembly_detail' u.pk %}" class="btn btn-sm btn-outline-secondary py-0 px-2">View</a></td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <div class="p-3 px-4 text-muted small">No units built yet. Pick a kit and build it to increase stock and record serial numbers.</div>
+            {% endif %}
         </div>
     </div>
 
@@ -314,15 +397,26 @@
                 {% csrf_token %}
                 <div class="modal-body p-4">
                     <div class="mb-3">
-                        <label class="form-label small fw-semibold">Component Part <span class="text-danger">*</span></label>
-                        {{ item_form.part }}
-                        <div class="form-check form-switch mt-2" id="explodeSubAssemblySwitchContainer" style="display: none;">
-                            <input class="form-check-input" type="checkbox" name="explode" value="1" id="explodeCheckbox" checked>
-                            <label class="form-check-label small fw-semibold text-primary" for="explodeCheckbox">
-                                <i class="bi bi-diagram-3 me-1"></i> Explode sub-assembly into constituent parts
-                            </label>
-                            <div class="form-text small" style="font-size: 0.75rem;">Separates this assembly into its individual component parts instead of adding a single assembly line.</div>
-                        </div>
+                        <label class="form-label small fw-semibold">Part or Sub-Assembly (by Part #) <span class="text-danger">*</span></label>
+                        <select name="part" id="id_part" class="form-select" required>
+                            <option value="">-- Select Part or Assembly --</option>
+                            <optgroup label="Parts (100–899)">
+                                {% for p in all_parts %}
+                                    <option value="{{ p.pk }}">
+                                        {{ p.part_number }} &mdash; {{ p.name|default:p.description|truncatechars:45 }} (On Hand: {{ p.quantity_on_hand }})
+                                    </option>
+                                {% endfor %}
+                            </optgroup>
+                            {% if available_boms %}
+                            <optgroup label="Assemblies / Sub-Assemblies (910–950)">
+                                {% for sb in available_boms %}
+                                    <option value="bom:{{ sb.pk }}">
+                                        {{ sb.assembly_number }} &mdash; {{ sb.name }} (Built Avail: {{ sb.quantity_available }})
+                                    </option>
+                                {% endfor %}
+                            </optgroup>
+                            {% endif %}
+                        </select>
                     </div>
                     <div class="row g-2 mb-3">
                         <div class="col-6">

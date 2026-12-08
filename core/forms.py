@@ -332,39 +332,52 @@ class PartDocumentForm(forms.ModelForm):
 class BOMForm(forms.ModelForm):
     class Meta:
         model = BOM
-        fields = ['category', 'assembly_number', 'target_assembly_part', 'target_assembly_number', 'name', 'description', 'notes']
+        fields = ['product_line', 'assembly_number', 'name', 'description', 'sale_price', 'notes']
         widgets = {
-            'category': forms.Select(attrs={'class': 'form-select', 'id': 'id_bom_category'}),
+            'product_line': forms.Select(attrs={'class': 'form-select', 'id': 'id_bom_product_line'}),
             'assembly_number': forms.TextInput(attrs={
                 'class': 'form-control font-monospace',
-                'placeholder': 'e.g. 910-001 (leave blank to auto-assign next 910-series #)'
+                'placeholder': '001 (auto if blank)'
             }),
-            'target_assembly_part': forms.Select(attrs={'class': 'form-select', 'id': 'id_target_assembly_part'}),
-            'target_assembly_number': forms.TextInput(attrs={
-                'class': 'form-control font-monospace',
-                'placeholder': 'Auto-filled from Target Assembly Part (or auto-generated)'
-            }),
-            'name': forms.TextInput(attrs={'class': 'form-control', 'placeholder': 'e.g. String BoM, Sensor Node BoM, Base Station BoM'}),
-            'description': forms.TextInput(attrs={'class': 'form-control', 'placeholder': 'Brief description of this BoM recipe'}),
+            'name': forms.TextInput(attrs={'class': 'form-control', 'placeholder': 'e.g. Sensor Node, Bin Assembly, Basic System, Antenna Hardware Kit'}),
+            'description': forms.TextInput(attrs={'class': 'form-control', 'placeholder': 'Brief description of this assembly'}),
+            'sale_price': forms.NumberInput(attrs={'class': 'form-control', 'step': '0.01', 'min': '0', 'placeholder': 'Defaults to Build Cost'}),
         }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if 'category' in self.fields:
-            self.fields['category'].queryset = Category.objects.filter(prefix__startswith='91').order_by('prefix', 'name')
-            self.fields['category'].empty_label = "-- Select 910-Series BoM Category --"
-        if 'target_assembly_part' in self.fields:
-            from django.db.models import Q
-            self.fields['target_assembly_part'].queryset = (
-                Part.objects.select_related('category')
-                .filter(
-                    Q(category__prefix__startswith='93') |
-                    Q(category__prefix__startswith='94') |
-                    Q(category__prefix__startswith='95')
-                )
-                .order_by('part_number')
-            )
-            self.fields['target_assembly_part'].empty_label = "-- Link to 930/940/950 Assembly Part (optional) --"
+        if 'sale_price' in self.fields:
+            self.fields['sale_price'].required = False
+        # Display only the suffix (without the 910-/920-/930-/940-/950- prefix) in the input
+        if not self.is_bound:
+            raw_num = (self.initial.get('assembly_number') or (self.instance.assembly_number if self.instance and self.instance.pk else '') or '').strip()
+            if raw_num and '-' in raw_num:
+                left, right = raw_num.split('-', 1)
+                if left in BOM.PRODUCT_LINE_PREFIXES.values():
+                    self.initial['assembly_number'] = right
+
+    def clean_assembly_number(self):
+        val = (self.cleaned_data.get('assembly_number') or '').strip()
+        if not val:
+            return ''
+        pl = self.cleaned_data.get('product_line') or self.data.get('product_line') or 'GW_PRODUCT'
+        prefix = BOM.PRODUCT_LINE_PREFIXES.get(pl, '910')
+        if '-' in val:
+            left, right = val.split('-', 1)
+            if left in BOM.PRODUCT_LINE_PREFIXES.values():
+                full_num = f"{prefix}-{right.strip()}"
+            else:
+                full_num = val
+        elif val.isdigit():
+            full_num = f"{prefix}-{val.zfill(3)}"
+        else:
+            full_num = f"{prefix}-{val}"
+        qs = BOM.objects.filter(assembly_number=full_num)
+        if self.instance and self.instance.pk:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise forms.ValidationError(f"Assembly number '{full_num}' already exists.")
+        return full_num
 
 
 class BOMItemForm(forms.ModelForm):
